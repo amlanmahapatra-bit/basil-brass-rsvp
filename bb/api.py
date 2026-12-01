@@ -20,7 +20,7 @@ from .db import get_factory
 from .interpreter import build_interpreter
 from .mail import build_adapter, build_mock_adapter
 from .mail.base import InboundEmail
-from .models import (AuditLog, EmailJob, EmailMessage, Event, EventReport, Guest, UploadAttempt, VipEscalation)
+from .models import (KeyValue, AuditLog, EmailJob, EmailMessage, Event, EventReport, Guest, UploadAttempt, VipEscalation)
 from .services import runner
 from .services.core import BusinessError, Core
 from .services.events import get_event_by_code, launch_event
@@ -64,8 +64,12 @@ def require_auth(authorization: str = Header(default=""), x_api_key: str = Heade
         raise HTTPException(401, "Missing or invalid access token")
 
 
+LAZY_TICK_MIN_SECONDS = 20
+
+
 def lazy_tick(core: Core) -> None:
-    """Serverless-friendly: due work (reminders, window close, sends) also advances when someone looks."""
+    """Serverless-friendly: due work (reminders, window close, sends, inbox) also advances when someone looks.
+    Throttled across ALL instances through a timestamp in the database, so most requests pay one cheap query."""
     global _last_lazy
     if not core.settings.lazy_tick:
         return
@@ -74,6 +78,16 @@ def lazy_tick(core: Core) -> None:
             return
         _last_lazy = time.time()
     try:
+        now = utcnow()
+        row = core.session.get(KeyValue, "last_tick")
+        if row is not None and (now - row.updated_at).total_seconds() < LAZY_TICK_MIN_SECONDS:
+            core.session.commit()
+            return
+        if row is None:
+            core.session.add(KeyValue(key="last_tick", value="", updated_at=now))
+        else:
+            row.updated_at = now
+        core.session.commit()                      # claim the slot first so concurrent requests skip
         runner.run_cycle(core)
     except Exception:       # noqa: BLE001
         core.session.rollback()

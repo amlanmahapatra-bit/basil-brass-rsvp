@@ -199,3 +199,16 @@ def test_email_test_endpoint_is_safe_and_honest_in_mock_mode(client, monkeypatch
     assert client.post("/api/email/test", json={"to": "victim@x.com"}).json()["to"] == "me@example.com"   # recipient cannot be chosen by caller
     cfg = client.get("/api/config").json()
     assert cfg["smtp_configured"] is False and cfg["email_test_available"] is True
+
+
+def test_lazy_tick_is_throttled_across_requests(client, monkeypatch):
+    calls = []
+    import bb.services.runner as runner
+    import bb.api as api
+    real = runner.run_cycle
+    monkeypatch.setattr(runner, "run_cycle", lambda core, *a, **k: (calls.append(1), real(core, *a, **k))[1])
+    monkeypatch.setattr(api, "_last_lazy", 0.0)
+    for _ in range(4):
+        monkeypatch.setattr(api, "_last_lazy", 0.0)          # bypass the per-process 3s guard; the DB throttle must still hold
+        assert client.get("/api/events").status_code == 200
+    assert len(calls) == 1                                   # one tick for four page views within 20s

@@ -199,3 +199,11 @@ class UploadAttempt(Base):
     ok: Mapped[bool] = mapped_column(Boolean, default=False)
     errors: Mapped[list] = mapped_column(JSON, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class KeyValue(Base):
+    """Tiny shared state (e.g. when the scheduler last ran) so serverless instances can throttle each other."""
+    __tablename__ = "kv"
+    key: Mapped[str] = mapped_column(String(60), primary_key=True)
+    value: Mapped[str] = mapped_column(String(200), default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
