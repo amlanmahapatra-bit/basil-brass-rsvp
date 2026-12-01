@@ -492,3 +492,16 @@ def test_own_outbound_mail_in_the_inbox_is_never_treated_as_a_guest_reply(env):
     r = env.reply(core, "G001", "anything", 4, message_id=out.message_id)       # provider echoes our Message-ID
     assert r["status"] == "IGNORED" and env.guest(core, "G001").status == "INVITED"
     assert env.sent("CLARIFICATION") == []
+
+
+def test_on_time_reply_discovered_after_finalisation_is_flagged_for_the_host(env):
+    core = env.launch(guests_n(1))
+    env.run_to(core, 1, 46)                                                 # window closed, report issued: guest = NO_REPLY
+    r = env.reply(core, "G001", "No, I am not coming", 50, date=env.t(10))  # but it was WRITTEN at minute 10 (poller found it late)
+    assert r["status"] == "LATE"
+    m = core.session.execute(select(EmailMessage).where(EmailMessage.status == "LATE")).scalar_one()
+    assert "BEFORE the deadline" in m.note and "NOT changed" in m.note
+    assert env.guest(core, "G001").status == "NO_REPLY"                       # emailed report is never rewritten
+    from bb.api import event_summary
+    ev = core.session.get(Event, env.event_id)
+    assert any("before the deadline" in a for a in event_summary(core, ev)["attention"])

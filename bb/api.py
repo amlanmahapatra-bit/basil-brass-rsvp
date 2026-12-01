@@ -168,6 +168,10 @@ def event_summary(core: Core, ev: Event) -> dict:
         attention.append(f"{esc} VIP escalation(s) need a host decision")
     if c["vip_waitlisted"]:
         attention.append(f"{c['vip_waitlisted']} VIP(s) waitlisted")
+    missed = s.execute(select(func.count()).select_from(EmailMessage).where(
+        EmailMessage.event_id == ev.id, EmailMessage.status == "LATE", EmailMessage.original_ts < ev.closes_at)).scalar() if ev.closes_at else 0
+    if missed:
+        attention.append(f"{missed} reply(ies) written before the deadline arrived after the final report - please review")
     now = core.eff_now(ev)
     remaining = max(0, int((ev.closes_at - now).total_seconds())) if ev.status == "ACTIVE" and ev.closes_at else None
     if ev.status == "ACTIVE" and c["vip_pending"] and remaining is not None and remaining < 15 * 60:

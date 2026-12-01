@@ -96,8 +96,13 @@ def process_inbound(core: Core, m: InboundEmail, real_now: datetime | None = Non
     ts = m.date if isinstance(m.date, datetime) and ev.launched_at and ev.launched_at <= m.date <= now + timedelta(minutes=5) else now
     late = ev.status != "ACTIVE" or (ev.closes_at is not None and ts >= ev.closes_at)
     if late:
-        return _store(core, m, mid, ev, g, "LATE", method,
-                      "received after the RSVP window closed; recorded for audit, no RSVP change", real_now, ts)
+        from ..clock import to_ist_str
+        if ev.closes_at is not None and ts < ev.closes_at:
+            note = (f"written at {to_ist_str(ts)}, BEFORE the deadline, but only received after the event was finalised; the final "
+                    "headcount had already been issued and was NOT changed - host: please review")
+        else:
+            note = "received after the RSVP window closed; recorded for audit, no RSVP change"
+        return _store(core, m, mid, ev, g, "LATE", method, note, real_now, ts)
     res = _store(core, m, mid, ev, g, "QUEUED", method, "", real_now, ts)
     if res["status"] != "QUEUED":
         return res
