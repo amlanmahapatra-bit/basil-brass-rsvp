@@ -21,7 +21,15 @@ def _int(name: str, default: int) -> int:
 @dataclass(frozen=True)
 class Settings:
     database_url: str
-    email_provider: str            # "mock" | "smtp"
+    email_provider: str            # default mode for new events: "mock" | "smtp" | "gmail"
+    live_provider_opt: str         # LIVE_PROVIDER: real provider offered as a per-event opt-in
+    live_access_code: str          # optional code required to tick "send real emails"
+    live_daily_cap: int
+    live_max_guests: int
+    google_client_id: str
+    google_client_secret: str
+    google_refresh_token: str
+    gmail_sender: str
     live_email_enabled: bool       # second, deliberate switch required for real sending
     smtp_host: str
     smtp_port: int
@@ -54,12 +62,37 @@ class Settings:
     allow_simulation: bool
 
     @property
+    def live_provider(self) -> str:
+        """Which real provider is configured ('gmail' | 'smtp' | '')."""
+        if self.live_provider_opt in ("gmail", "smtp"):
+            return self.live_provider_opt
+        return self.email_provider if self.email_provider in ("gmail", "smtp") else ""
+
+    @property
+    def default_live(self) -> bool:
+        return self.email_provider in ("gmail", "smtp")
+
+    @property
+    def gmail_configured(self) -> bool:
+        return bool(self.google_client_id and self.google_client_secret and self.google_refresh_token and self.gmail_sender)
+
+    @property
+    def smtp_configured(self) -> bool:
+        return bool(self.smtp_host and self.smtp_username and self.smtp_password and self.smtp_from)
+
+    @property
+    def live_available(self) -> bool:
+        """Real sending needs a provider, complete credentials AND the deliberate LIVE_EMAIL_ENABLED switch."""
+        ok = self.gmail_configured if self.live_provider == "gmail" else self.smtp_configured if self.live_provider == "smtp" else False
+        return bool(self.live_email_enabled and ok)
+
+    @property
     def is_mock(self) -> bool:
-        return self.email_provider == "mock"
+        return not self.default_live
 
     @property
     def live_sending(self) -> bool:
-        return self.email_provider == "smtp" and self.live_email_enabled
+        return self.live_available
 
     @staticmethod
     def from_env() -> "Settings":
@@ -74,6 +107,14 @@ class Settings:
         return Settings(
             database_url=db,
             email_provider=os.environ.get("EMAIL_PROVIDER", "mock").strip().lower(),
+            live_provider_opt=os.environ.get("LIVE_PROVIDER", "").strip().lower(),
+            live_access_code=os.environ.get("LIVE_ACCESS_CODE", "").strip(),
+            live_daily_cap=_int("LIVE_DAILY_SEND_CAP", 150),
+            live_max_guests=_int("LIVE_MAX_GUESTS_PER_EVENT", 30),
+            google_client_id=os.environ.get("GOOGLE_CLIENT_ID", "").strip(),
+            google_client_secret=os.environ.get("GOOGLE_CLIENT_SECRET", "").strip(),
+            google_refresh_token=os.environ.get("GOOGLE_REFRESH_TOKEN", "").strip(),
+            gmail_sender=os.environ.get("GMAIL_SENDER", "").strip(),
             live_email_enabled=_bool("LIVE_EMAIL_ENABLED", False),
             smtp_host=os.environ.get("SMTP_HOST", ""),
             smtp_port=_int("SMTP_PORT", 587),

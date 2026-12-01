@@ -459,7 +459,7 @@ def test_active_live_event_is_never_replaced(env):
     from bb.services.core import BusinessError
     import pytest
     core = env.launch(guests_n(1))
-    ev = core.session.get(Event, env.event_id); ev.email_mode = "smtp"; core.session.commit()
+    ev = core.session.get(Event, env.event_id); ev.email_mode = "live"; core.session.commit()
     with pytest.raises(BusinessError) as e:
         submit_upload(core, make_xlsx(guests=guests_n(1), event=EV), "again.xlsx", True, env.t(1))
     assert e.value.code == "DUPLICATE_EVENT"

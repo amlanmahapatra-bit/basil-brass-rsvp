@@ -44,20 +44,51 @@ const empty = (t) => `<div class="empty">${esc(t)}</div>`;
 const countdown = (s) => s == null ? "" : s <= 0 ? "closing…" : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s left`;
 
 /* ---------- routing ---------- */
+const panel = $("#panel");
 function route() {
   clearInterval(timer);
   const h = location.hash.replace(/^#/, "") || "/";
   const parts = h.split("/").filter(Boolean);
-  document.querySelectorAll("nav a[data-nav]").forEach((a) => a.classList.toggle("on", (a.dataset.nav === "dash" && !parts.length) || (a.dataset.nav === "create" && parts[0] === "create")));
-  loadNav();
-  if (!parts.length) return dashboard();
-  if (parts[0] === "create") return createEvent();
+  const open = parts.length > 0;
+  panel.hidden = !open;
+  document.documentElement.classList.toggle("panel-open", open);
+  if (!open) { view.innerHTML = ""; markNav(null); return; }          // "#/" = the lantern scene only
+  panel.scrollTop = 0;
   if (parts[0] === "e" && parts[1]) {
+    const code = decodeURIComponent(parts[1]);
+    sessionStorageSet("bb_last_event", code);
+    markNav(parts[2] || "overview");
+    loadNav();
     const tab = parts[2] || "overview";
-    return ({ overview, guests, emails, report, audit }[tab] || overview)(decodeURIComponent(parts[1]));
+    return ({ overview, guests, emails, report, audit }[tab] || overview)(code);
   }
+  loadNav();
+  if (parts[0] === "create") { markNav("create"); return createEvent(); }
+  if (parts[0] === "events") { markNav("events"); return dashboard(); }
   view.innerHTML = empty("Page not found.");
 }
+function markNav(tab) {
+  document.querySelectorAll(".nav a").forEach((a) => a.classList.toggle("on", a.dataset.act === (tab === "overview" ? "events" : tab)));
+}
+// nav words that need an event (guests/emails/report/audit) open the event you were last looking at
+async function currentEvent() {
+  const m = location.hash.match(/^#\/e\/([^/]+)/);
+  if (m) return decodeURIComponent(m[1]);
+  const last = sessionStorageGet("bb_last_event");
+  try {
+    const list = (await api("/events")).body;
+    if (last && list.some((e) => e.event_code === last)) return last;
+    return list.length ? list[0].event_code : null;
+  } catch { return last; }
+}
+document.querySelectorAll(".nav a").forEach((a) => a.addEventListener("click", async (ev) => {
+  const act = a.dataset.act;
+  if (act === "events" || act === "create") return;                  // plain hash links
+  ev.preventDefault();
+  const code = await currentEvent();
+  if (!code) { toast("Create an event first"); location.hash = "#/create"; return; }
+  location.hash = "#/e/" + encodeURIComponent(code) + (act === "guests" || act === "emails" || act === "report" || act === "audit" ? "/" + act : "");
+}));
 window.addEventListener("hashchange", route);
 
 async function loadNav() {
@@ -117,7 +148,8 @@ function createEvent() {
       return;
     }
     const ev = v.event;
-    const live = CONFIG.live_email_enabled;
+    const canLive = !!CONFIG.live_available, liveDefault = !!CONFIG.live_default;
+    const isLive = () => canLive && (liveDefault || !!($("#liveChk") && $("#liveChk").checked));
     out.innerHTML = `
       <div class="banner b-ok"><b>File is valid.</b> ${v.guest_count} guest${v.guest_count === 1 ? "" : "s"} (${v.vip_count} VIP). Review the details, then confirm.</div>
       ${v.warnings.length ? `<div class="banner b-warn"><b>Warnings</b><ul style="margin:6px 0 0 18px;padding:0">${v.warnings.map((w) => `<li>${esc(w.message)}</li>`).join("")}</ul></div>` : ""}
@@ -125,13 +157,23 @@ function createEvent() {
         <tr><th>Event ID</th><td>${esc(ev.event_code)}</td></tr><tr><th>Name</th><td>${esc(ev.name)}</td></tr><tr><th>Venue capacity</th><td>${ev.venue_capacity}</td></tr><tr><th>Host email</th><td>${esc(ev.host_email)}</td></tr>
         <tr><th>Reminder gap</th><td>${ev.reminder_gap_minutes} min (max 2 reminders)</td></tr><tr><th>RSVP window</th><td>${ev.rsvp_window_minutes} min after the first email</td></tr></tbody></table></div>
         <div class="card"><h3>What happens next</h3><p class="small">Each guest gets one personalised invitation. Replies are read automatically, non-responders are reminded, and when the window closes the host (${esc(ev.host_email)}) receives the final headcount. <b>The caterer is never contacted.</b></p>
-        <div class="banner ${live ? "b-bad" : "b-info"}">${live ? "LIVE email is active: invitations will be sent to real addresses." : "Simulation mode: emails are recorded as SIMULATED and nothing leaves the system."}</div>
-        <button class="primary" id="confirm">${live ? "Confirm & send invitations" : "Confirm & start (simulation)"}</button></div></div>
+        ${canLive && !liveDefault ? `<label class="check"><input type="checkbox" id="liveChk"><span><b>Send real emails</b> through ${esc(String(CONFIG.live_provider).toUpperCase())} to these ${v.guest_count} guests (max ${CONFIG.live_max_guests}). Leave unticked to simulate.</span></label>${CONFIG.live_requires_code ? `<input id="liveCode" type="password" placeholder="Access code for real emails" autocomplete="off" style="width:100%;margin-bottom:10px">` : ""}` : ""}
+        <div class="banner b-info" id="modeBanner"></div>
+        <button class="primary" id="confirm"></button></div></div>
       <div class="section"><h2>Guest list</h2><div class="tw"><table><thead><tr><th>Guest ID</th><th>Name</th><th>Email</th><th>VIP</th></tr></thead><tbody>${v.guests.map((g) => `<tr><td>${esc(g.guest_code)}</td><td>${esc(g.name)}</td><td>${esc(g.email)}</td><td>${g.is_vip ? '<span class="vip">VIP</span>' : "No"}</td></tr>`).join("")}</tbody></table></div></div>`;
+    const paint = () => {
+      const l = isLive();
+      $("#modeBanner").className = "banner " + (l ? "b-bad" : "b-info");
+      $("#modeBanner").textContent = l ? "REAL email: invitations will be sent to the guests' actual addresses." : "Simulation: emails are recorded as SIMULATED and nothing leaves the system.";
+      $("#confirm").textContent = l ? "Confirm & send real invitations" : "Confirm & start (simulation)";
+    };
+    paint(); if ($("#liveChk")) $("#liveChk").onchange = paint;
     $("#confirm").onclick = async (e) => {
-      if (live && !confirm(`Send ${v.guest_count} real invitation emails now?`)) return;
+      const live = isLive();
+      if (live && !confirm(`Send ${v.guest_count} real invitation emails now? This cannot be undone.`)) return;
       e.target.disabled = true;
       const fd3 = new FormData(); fd3.append("file", file); fd3.append("launch", "true");
+      if (live) { fd3.append("live", "true"); if ($("#liveCode")) fd3.append("live_code", $("#liveCode").value); }
       try { const r = await api("/events", { method: "POST", body: fd3 }); toast("Event created"); location.hash = "#/e/" + encodeURIComponent(r.body.event_code); }
       catch (err) { e.target.disabled = false; out.insertAdjacentHTML("afterbegin", `<div class="banner b-bad">${esc(err.message)}</div>`); }
     };
@@ -143,12 +185,12 @@ function eventHead(e, tab) {
   const c = encodeURIComponent(e.event_code);
   const t = (id, label) => `<a href="#/e/${c}/${id === "overview" ? "" : id}" class="${tab === id ? "on" : ""}">${label}</a>`;
   return `<div class="head"><div><h1>${esc(e.name)}</h1><div class="sub">${esc(e.event_code)} · ${pill(e.status)} · capacity ${e.venue_capacity} · host ${esc(e.host_email)}${e.status === "ACTIVE" ? ` · <b>${esc(countdown(e.seconds_remaining))}</b>` : ""}</div></div></div>
-    ${e.email_mode === "mock" ? `<div class="banner b-info"><b>Simulation mode.</b> No real email is sent; emails are recorded as SIMULATED. ${e.simulated_clock_offset_seconds ? `Event clock is advanced by ${Math.round(e.simulated_clock_offset_seconds / 60)} min.` : ""}</div>` : ""}
+    ${e.live ? `<div class="banner b-bad"><b>Live event.</b> Real emails are being sent to guests and replies are read from the connected mailbox.</div>` : `<div class="banner b-info"><b>Simulation mode.</b> No real email is sent; emails are recorded as SIMULATED. ${e.simulated_clock_offset_seconds ? `Event clock is advanced by ${Math.round(e.simulated_clock_offset_seconds / 60)} min.` : ""}</div>`}
     <div class="tabs">${t("overview", "Overview")}${t("guests", "Guests")}${t("emails", "Email activity")}${t("report", "Final report")}${t("audit", "Audit log")}</div>`;
 }
 async function getEvent(code) {
   try { return (await api("/events/" + encodeURIComponent(code))).body; }
-  catch (e) { view.innerHTML = `<div class="banner b-bad">${esc(e.message)}</div><a href="#/">Back to dashboard</a>`; throw e; }
+  catch (e) { view.innerHTML = `<div class="banner b-bad">${esc(e.message)}</div><a href="#/events">Back to dashboard</a>`; throw e; }
 }
 
 /* ---------- Screen 3: overview ---------- */
@@ -168,7 +210,7 @@ async function overview(code) {
       </div>
       <div class="card section"><div class="row" style="justify-content:space-between"><b>Seats</b><span class="muted small">${c.headcount} of ${e.venue_capacity} used · RSVP deadline ${esc(e.closes_at_ist)}</span></div><div style="margin-top:8px">${bar(c.headcount, e.venue_capacity)}</div></div>
       <div class="section"><h2>Breakdown</h2><div class="grid">${stat(c.declined, "Declined")}${stat(c.no_reply, "No reply / unclear")}${stat(c.do_not_contact, "Do-not-contact")}${stat(`${e.reminder_gap_minutes} min`, "Reminder gap", "max 2 reminders")}${stat(`${e.rsvp_window_minutes} min`, "RSVP window")}</div></div>
-      ${e.email_mode === "mock" && e.status === "ACTIVE" ? `<div class="card section"><h2>Simulation tools</h2><p class="small muted">Mock mode only. A simulated reply goes through exactly the same pipeline as a real inbound email (matching, AI interpretation, business rules).</p>
+      ${!e.live && e.status === "ACTIVE" ? `<div class="card section"><h2>Simulation tools</h2><p class="small muted">Mock mode only. A simulated reply goes through exactly the same pipeline as a real inbound email (matching, AI interpretation, business rules).</p>
         <div class="two"><div><label class="small" for="simGuest">Guest</label><br><select id="simGuest"></select><br><label class="small" for="simBody" style="display:block;margin-top:8px">Reply text</label><textarea id="simBody" placeholder="e.g. Yes, I'll bring my wife. We are both vegetarian.">${esc(simState.text || "")}</textarea><button class="primary" id="simSend" style="margin-top:8px">Send simulated reply</button></div>
         <div><b>Advance event clock</b><p class="small muted">Runs the scheduler minute by minute, so reminders, the deadline, escalations and the final report happen as they would in real time.</p><div class="row"><button data-adv="5">+5 min</button><button data-adv="15">+15 min</button><button data-adv="${Math.max(1, Math.ceil((e.seconds_remaining || 60) / 60) + 1)}" id="advClose">Jump to window close</button></div></div></div></div>` : ""}`;
     $("#launch")?.addEventListener("click", async () => { try { await api(`/events/${encodeURIComponent(code)}/launch`, { method: "POST" }); toast("Invitations queued"); render(); } catch (er) { toast(er.message); } });
@@ -272,7 +314,7 @@ async function audit(code) {
 (async function boot() {
   try {
     CONFIG = (await api("/config")).body;
-    $("#modeBadge").innerHTML = `<b>${CONFIG.live_email_enabled ? "LIVE email" : "Simulation mode"}</b>${CONFIG.live_email_enabled ? "real emails are being sent" : "no real email is sent"} · interpreter: ${esc(CONFIG.interpreter)}${CONFIG.ephemeral_storage ? `<br><span style="color:var(--bad)">Storage is temporary on this deployment.</span>` : ""}`;
+    $("#modeBadge").innerHTML = `<b>${CONFIG.live_available ? "Real email ready" : "Simulation"}</b>${CONFIG.live_available ? "opt in per event" : "no real email is sent"} · ${esc(CONFIG.interpreter)}${CONFIG.ephemeral_storage ? ` · <span style="color:var(--bad)">temporary storage</span>` : ""}`;
   } catch { $("#modeBadge").textContent = "API unreachable"; }
   route();
 })();

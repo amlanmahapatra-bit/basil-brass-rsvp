@@ -23,6 +23,18 @@ class Core:
     adapter: object
     interpreter: object
     settings: Settings
+    live_adapter: object | None = None
+
+    # ---- email adapter selection ----------------------------------------------
+    def adapter_for(self, ev: Event | None, live_flag: bool = False):
+        """Live events (and live-flagged host notices) use the real provider; everything else stays simulated."""
+        use_live = (ev.email_mode == "live") if ev is not None else live_flag
+        if not use_live:
+            return self.adapter
+        if self.live_adapter is None:
+            from ..mail import get_live_adapter
+            self.live_adapter = get_live_adapter(self.settings)
+        return self.live_adapter
 
     # ---- time ------------------------------------------------------------
     def eff_now(self, ev: Event, real_now: datetime | None = None) -> datetime:

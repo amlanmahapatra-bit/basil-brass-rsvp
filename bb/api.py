@@ -18,7 +18,7 @@ from .clock import utcnow, to_ist_str
 from .config import get_settings
 from .db import get_factory
 from .interpreter import build_interpreter
-from .mail import build_adapter
+from .mail import build_adapter, build_mock_adapter
 from .mail.base import InboundEmail
 from .models import (AuditLog, EmailJob, EmailMessage, Event, EventReport, Guest, UploadAttempt, VipEscalation)
 from .services import runner
@@ -48,7 +48,7 @@ def get_core():
         _interp = build_interpreter(s)
     sess = get_factory()()
     try:
-        yield Core(sess, build_adapter(s), _interp, s)
+        yield Core(sess, build_mock_adapter(), _interp, s)
     finally:
         sess.close()
 
@@ -163,7 +163,7 @@ def event_summary(core: Core, ev: Event) -> dict:
         "host_email": ev.host_email, "status": ev.status, "reminder_gap_minutes": ev.reminder_gap_minutes,
         "rsvp_window_minutes": ev.rsvp_window_minutes, "launched_at": iso(ev.launched_at), "closes_at": iso(ev.closes_at),
         "closes_at_ist": to_ist_str(ev.closes_at), "finalized_at": iso(ev.finalized_at), "seconds_remaining": remaining,
-        "email_mode": ev.email_mode, "simulated_clock_offset_seconds": ev.sim_offset_seconds, "counts": c,
+        "email_mode": ev.email_mode, "live": ev.email_mode == "live", "simulated_clock_offset_seconds": ev.sim_offset_seconds, "counts": c,
         "attention": attention, "source_filename": ev.source_filename, "created_at": iso(ev.created_at),
     }
 
@@ -189,21 +189,25 @@ def health():
     except Exception as exc:    # noqa: BLE001
         db = f"error: {type(exc).__name__}"
     return {"status": "ok" if db == "ok" else "degraded", "database": db, "time": iso(utcnow()),
-            "email_provider": s.email_provider, "live_email": s.live_sending}
+            "email_provider": s.email_provider, "live_email": s.live_available}
 
 
 @app.get("/api/config")
 def config():
     s = get_settings()
     ephemeral = s.database_url.startswith("sqlite") and bool(os.environ.get("VERCEL"))
-    return {"email_provider": s.email_provider, "live_email_enabled": s.live_sending, "simulation_mode": s.is_mock,
+    return {"email_provider": s.email_provider, "live_provider": s.live_provider, "live_available": s.live_available,
+            "live_email_enabled": s.live_available, "live_default": s.default_live, "live_requires_code": bool(s.live_access_code),
+            "live_max_guests": s.live_max_guests, "simulation_mode": not s.live_available,
             "interpreter": "anthropic" if s.llm_provider == "anthropic" else "rules", "auth_mode": s.auth_mode,
-            "smtp_configured": bool(s.smtp_host and s.smtp_username and s.smtp_password and s.smtp_from),
+            "smtp_configured": s.smtp_configured, "gmail_configured": s.gmail_configured,
             "imap_configured": bool(s.imap_host and s.imap_username and s.imap_password),
             "webhook_configured": bool(s.inbound_webhook_secret), "email_test_available": bool(s.email_test_recipient),
             "max_upload_bytes": s.max_upload_bytes, "ephemeral_storage": ephemeral,
-            "notice": ("Mock email mode: no real email is sent; messages are recorded as SIMULATED." if s.is_mock else
-                       "LIVE email mode is active." if s.live_sending else "SMTP configured but not activated.")}
+            "notice": ("Real email via " + s.live_provider.upper() + " is available per event; events are simulated unless you opt in."
+                       if s.live_available and not s.default_live else
+                       "LIVE email is on for new events." if s.live_available else
+                       "Simulation mode: no real email is sent; messages are recorded as SIMULATED.")}
 
 
 @app.post("/api/email/test", dependencies=[Depends(require_auth)])
@@ -215,14 +219,18 @@ def email_test(core: Core = Depends(get_core)):
     to = core.settings.email_test_recipient
     if not to:
         raise BusinessError("Set EMAIL_TEST_RECIPIENT to the address that should receive the test message.", "NOT_CONFIGURED", 400)
-    domain = (core.settings.smtp_from.rsplit("@", 1)[-1].strip(" >") if core.settings.smtp_from else "") or "basilbrass.local"
+    frm = core.settings.gmail_sender or core.settings.smtp_from
+    domain = (frm.rsplit("@", 1)[-1].strip(" >") if frm else "") or "basilbrass.local"
     msg = OutboundEmail(to=to, subject="[TEST] Basil & Brass email check",
                         body="This is a test message from the Basil & Brass RSVP Desk.\n\nIf you can read this, outbound email is working. "
-                             "No guest was contacted.\n", message_id=f"<test-{uuid.uuid4().hex}@{domain}>", from_addr=core.settings.smtp_from)
+                             "No guest was contacted.\n", message_id=f"<test-{uuid.uuid4().hex}@{domain}>", from_addr=frm)
     try:
-        res = core.adapter.send(msg)
+        adapter = core.adapter_for(None, core.settings.live_available)
+        res = adapter.send(msg)
+    except RuntimeError as exc:
+        return JSONResponse({"sent": False, "provider": "none", "error": str(exc)[:300]}, status_code=409)
     except (TransientEmailError, PermanentEmailError) as exc:
-        return JSONResponse({"sent": False, "provider": core.adapter.name, "error": str(exc)[:300]}, status_code=502)
+        return JSONResponse({"sent": False, "provider": adapter.name, "error": str(exc)[:300]}, status_code=502)
     return {"sent": not res.simulated, "simulated": res.simulated, "provider": res.provider, "to": to,
             "note": "SIMULATED: mock mode, nothing was delivered." if res.simulated else f"Delivered to the SMTP server for {to}."}
 
@@ -261,18 +269,32 @@ async def validate_only(file: UploadFile | None = File(default=None), core: Core
     return out
 
 
+def _flag(v: str) -> bool:
+    return v.strip().lower() in ("1", "true", "yes", "on")
+
+
 @app.post("/api/events", dependencies=[Depends(require_auth)])
 async def create_event(file: UploadFile | None = File(default=None), launch: str = Form(default=""),
-                       core: Core = Depends(get_core)):
-    """Upload -> validate -> create. `launch` defaults to true in mock mode; live mode requires launch=true explicitly."""
-    data, name = await _read_upload(file, core.settings.max_upload_bytes)
-    do_launch = (launch.strip().lower() in ("1", "true", "yes", "on")) if launch.strip() else core.settings.is_mock
-    out = runner.submit_upload(core, data, name, do_launch)
+                       live: str = Form(default=""), live_code: str = Form(default=""), core: Core = Depends(get_core)):
+    """Upload -> validate -> create. Events are SIMULATED unless `live=true` (real email via the configured provider).
+    `launch` defaults to true for simulated events; live events must be launched explicitly (`launch=true`)."""
+    s = core.settings
+    data, name = await _read_upload(file, s.max_upload_bytes)
+    want_live = _flag(live) or s.default_live
+    if want_live:
+        if not s.live_available:
+            raise BusinessError("Real email is not available on this deployment (provider credentials or LIVE_EMAIL_ENABLED missing).",
+                                "LIVE_UNAVAILABLE", 409)
+        if s.live_access_code and not hmac.compare_digest(live_code.encode(), s.live_access_code.encode()):
+            raise BusinessError("The access code for real emails is missing or wrong.", "LIVE_CODE_INVALID", 403)
+    do_launch = _flag(launch) if launch.strip() else (not want_live)
+    out = runner.submit_upload(core, data, name, do_launch, live=want_live)
     if not out["created"]:
         return JSONResponse({"created": False, "validation": out["validation"], "host_notified": out["host_notified"],
                              "message": "File rejected. No invitations were sent.",
                              "error": {"code": "VALIDATION_FAILED", "message": "The workbook has errors; nothing was sent to anyone."}},
                             status_code=422)
+    out["live"] = want_live
     return JSONResponse(out, status_code=201)
 
 
@@ -412,9 +434,9 @@ class SimReply(BaseModel):
 @app.post("/api/events/{code}/simulate-reply", dependencies=[Depends(require_auth)])
 def simulate_reply(code: str, payload: SimReply, core: Core = Depends(get_core)):
     """Mock mode only: injects a guest reply through the exact same pipeline as a real inbound email."""
-    if not core.settings.is_mock:
-        raise BusinessError("Simulated replies are only available in mock email mode.", "NOT_SIMULATION", 403)
     ev = _event_or_404(core, code)
+    if ev.email_mode != "mock":
+        raise BusinessError("Simulated replies are only available for simulated (non-live) events.", "NOT_SIMULATION", 403)
     g = core.session.execute(select(Guest).where(Guest.event_id == ev.id, func.lower(Guest.guest_code) == payload.guest_code.lower())).scalar_one_or_none()
     if g is None:
         raise BusinessError("Guest not found", "NOT_FOUND", 404)
@@ -471,7 +493,7 @@ def cron_tick(authorization: str = Header(default=""), core: Core = Depends(get_
     if secret:
         if not hmac.compare_digest(authorization.encode(), f"Bearer {secret}".encode()):
             raise HTTPException(401, "Invalid cron secret")
-    elif not core.settings.is_mock:
+    elif core.settings.live_available:
         raise HTTPException(503, "CRON_SECRET must be configured when live email is enabled")
     return runner.run_cycle(core)
 

@@ -2,7 +2,7 @@
 re-validated against current state right before sending, and deduplicated by idempotency key."""
 from __future__ import annotations
 from datetime import datetime, timedelta
-from sqlalchemy import select, update, or_, and_
+from sqlalchemy import select, update, or_, and_, func
 from ..clock import utcnow
 from ..mail import templates
 from ..mail.base import OutboundEmail, TransientEmailError, PermanentEmailError
@@ -112,6 +112,17 @@ def execute(core: Core, job: EmailJob, now_real: datetime) -> str:
 
     to, subject, body = _compose(core, job, ev, g)
     mid = message_id_for(job.idempotency_key, _domain(core))
+    try:
+        adapter = core.adapter_for(ev, bool(job.payload.get("live")))
+    except RuntimeError as exc:       # live provider not usable (missing credentials / not activated)
+        return _dead(core, job, ev, g, to, subject, body, mid, f"live email unavailable: {exc}", now, "live")
+    if not adapter.simulated and _over_daily_cap(core, now_real):
+        job.status, job.locked_until, job.attempts = "PENDING", None, max(0, job.attempts - 1)
+        job.next_attempt_at = now + timedelta(minutes=10)
+        job.last_error = f"daily send cap ({core.settings.live_daily_cap}) reached; will retry"
+        core.audit(job.event_id, job.guest_id, "SYSTEM", "EMAIL_DEFERRED_CAP", kind=job.kind, cap=core.settings.live_daily_cap)
+        s.commit()
+        return "PENDING"
     in_reply_to = ""
     if g is not None and job.kind in ("REMINDER", "CLARIFICATION", "WAITLIST"):
         inv = s.execute(select(EmailMessage).where(EmailMessage.idempotency_key == f"inv:{ev.id}:{g.id}")).scalar_one_or_none()
@@ -119,11 +130,11 @@ def execute(core: Core, job: EmailJob, now_real: datetime) -> str:
     out = OutboundEmail(to=to, subject=subject, body=body, message_id=mid, in_reply_to=in_reply_to,
                         references=in_reply_to, from_addr=core.settings.smtp_from)
     try:
-        result = core.adapter.send(out)
+        result = adapter.send(out)
     except TransientEmailError as exc:
         job.last_error = str(exc)[:300]
         if job.attempts >= job.max_attempts:
-            return _dead(core, job, ev, g, to, subject, body, mid, f"gave up after {job.attempts} attempts: {exc}", now)
+            return _dead(core, job, ev, g, to, subject, body, mid, f"gave up after {job.attempts} attempts: {exc}", now, adapter.name)
         delay = min(30 * 2 ** (job.attempts - 1), 600)
         job.status, job.locked_until = "PENDING", None
         job.next_attempt_at = now + timedelta(seconds=delay)
@@ -131,7 +142,7 @@ def execute(core: Core, job: EmailJob, now_real: datetime) -> str:
         s.commit()
         return "PENDING"
     except PermanentEmailError as exc:
-        return _dead(core, job, ev, g, to, subject, body, mid, f"permanent failure: {exc}", now)
+        return _dead(core, job, ev, g, to, subject, body, mid, f"permanent failure: {exc}", now, adapter.name)
 
     s.add(EmailMessage(event_id=job.event_id, guest_id=job.guest_id, direction="OUT", kind=job.kind,
                        status="SIMULATED" if result.simulated else "SENT", provider=result.provider,
@@ -153,10 +164,17 @@ def execute(core: Core, job: EmailJob, now_real: datetime) -> str:
     return "SENT"
 
 
-def _dead(core, job, ev, g, to, subject, body, mid, error, now) -> str:
+def _over_daily_cap(core: Core, now_real: datetime) -> bool:
+    since = now_real - timedelta(hours=24)
+    n = core.session.execute(select(func.count()).select_from(EmailMessage).where(
+        EmailMessage.direction == "OUT", EmailMessage.status == "SENT", EmailMessage.created_at >= since)).scalar()
+    return n >= core.settings.live_daily_cap
+
+
+def _dead(core, job, ev, g, to, subject, body, mid, error, now, provider="") -> str:
     job.status, job.last_error, job.completed_at, job.locked_until = "DEAD", error[:300], utcnow(), None
     core.session.add(EmailMessage(event_id=job.event_id, guest_id=job.guest_id, direction="OUT", kind=job.kind,
-                                  status="FAILED", provider=core.adapter.name, subject=subject, body=body,
+                                  status="FAILED", provider=provider, subject=subject, body=body,
                                   to_addr=to, message_id=mid + f"#failed{job.id}", error=error[:500],
                                   note=f"delivery failure for job {job.id}", created_at=now))
     core.audit(job.event_id, job.guest_id, "SYSTEM", "EMAIL_FAILED", kind=job.kind, to=to, error=error[:300])

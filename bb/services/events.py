@@ -17,21 +17,28 @@ def record_upload(core: Core, filename: str, res: ValidationResult) -> None:
                filename=filename, errors=len(res.errors), warnings=len(res.warnings))
 
 
-def create_event(core: Core, res: ValidationResult, filename: str) -> Event:
-    ev, _ = create_or_replace_event(core, res, filename)
+def create_event(core: Core, res: ValidationResult, filename: str, live: bool = False) -> Event:
+    ev, _ = create_or_replace_event(core, res, filename, live)
     return ev
 
 
-def create_or_replace_event(core: Core, res: ValidationResult, filename: str) -> tuple[Event, bool]:
+def create_or_replace_event(core: Core, res: ValidationResult, filename: str, live: bool = False) -> tuple[Event, bool]:
     if not res.ok or res.event is None:
         raise BusinessError("Workbook failed validation", "VALIDATION_FAILED", 422)
+    if live:
+        if not core.settings.live_available:
+            raise BusinessError("Real email is not available on this deployment (provider credentials / LIVE_EMAIL_ENABLED missing).",
+                                "LIVE_UNAVAILABLE", 409)
+        if len(res.guests) > core.settings.live_max_guests:
+            raise BusinessError(f"Real-email events are limited to {core.settings.live_max_guests} guests "
+                                f"(this file has {len(res.guests)}).", "LIVE_GUEST_CAP", 422)
     pe = res.event
     existing = get_event_by_code(core, pe.event_code)
     replaced = False
     if existing is not None:
         # Re-uploading an event ID replaces the old event (so test runs can be repeated). The one exception: an
         # ACTIVE event that really sent live email is never overwritten - its guests have been contacted.
-        if existing.email_mode == "smtp" and existing.status == "ACTIVE":
+        if existing.email_mode == "live" and existing.status == "ACTIVE":
             raise BusinessError(f"Event '{pe.event_code}' is running with live email and cannot be replaced. "
                                 "Use a different event ID.", "DUPLICATE_EVENT", 409)
         old = (existing.id, existing.status, existing.name)
@@ -43,14 +50,14 @@ def create_or_replace_event(core: Core, res: ValidationResult, filename: str) ->
         replaced = True
     ev = Event(event_code=pe.event_code, name=pe.name, venue_capacity=pe.venue_capacity, host_email=pe.host_email,
                reminder_gap_minutes=pe.reminder_gap_minutes, rsvp_window_minutes=pe.rsvp_window_minutes,
-               status="DRAFT", source_filename=filename[:300], email_mode=core.settings.email_provider)
+               status="DRAFT", source_filename=filename[:300], email_mode="live" if live else "mock")
     core.session.add(ev)
     core.session.flush()
     for i, g in enumerate(res.guests):
         core.session.add(Guest(event_id=ev.id, guest_code=g.guest_code, row_order=i, name=g.name, email=g.email,
                                is_vip=g.is_vip, status="INVITED"))
     core.audit(ev.id, None, "HOST", "EVENT_CREATED", guests=len(res.guests), capacity=pe.venue_capacity,
-               filename=filename, mode=core.settings.email_provider)
+               filename=filename, mode="live" if live else "mock")
     core.session.flush()
     return ev, replaced
 
@@ -61,8 +68,8 @@ def launch_event(core: Core, event_id: int, real_now: datetime | None = None) ->
     if ev.status != "DRAFT":
         raise BusinessError(f"Event {ev.event_code} is already {ev.status}; invitations are only queued once.",
                             "ALREADY_LAUNCHED", 409)
-    if core.settings.email_provider == "smtp" and not core.settings.live_email_enabled:
-        raise BusinessError("Live email is not activated (LIVE_EMAIL_ENABLED).", "LIVE_EMAIL_DISABLED", 409)
+    if ev.email_mode == "live" and not core.settings.live_available:
+        raise BusinessError("Live email is not available/activated (LIVE_EMAIL_ENABLED and provider credentials).", "LIVE_EMAIL_DISABLED", 409)
     now = core.eff_now(ev, real_now)
     ev.status = "ACTIVE"
     ev.launched_at = now
@@ -71,6 +78,6 @@ def launch_event(core: Core, event_id: int, real_now: datetime | None = None) ->
     for g in guests:
         core.enqueue("INVITATION", ev.id, g.id, f"inv:{ev.id}:{g.id}", now)
     core.audit(ev.id, None, "HOST", "EVENT_LAUNCHED", invitations_queued=len(guests),
-               closes_at=ev.closes_at.isoformat(), provider=core.settings.email_provider)
+               closes_at=ev.closes_at.isoformat(), mode=ev.email_mode)
     core.session.flush()
     return ev

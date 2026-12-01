@@ -21,7 +21,7 @@ def main() -> None:
     adapter = build_adapter(s)
     signal.signal(signal.SIGTERM, lambda *_: globals().__setitem__("_stop", True))
     signal.signal(signal.SIGINT, lambda *_: globals().__setitem__("_stop", True))
-    log.info("worker started (email=%s live=%s interpreter=%s poll=%ss)", s.email_provider, s.live_sending, interp.name, s.worker_poll_seconds)
+    log.info("worker started (email=%s live=%s interpreter=%s poll=%ss)", s.email_provider, s.live_available, interp.name, s.worker_poll_seconds)
     while not _stop:
         sess = get_factory()()
         try:

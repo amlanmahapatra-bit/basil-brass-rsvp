@@ -160,15 +160,16 @@ def test_token_auth_mode_protects_data_but_not_health_or_webhook_secret_path(cli
 
 
 def test_live_mode_refuses_without_activation(monkeypatch):
-    monkeypatch.setenv("EMAIL_PROVIDER", "smtp")
+    monkeypatch.setenv("LIVE_PROVIDER", "smtp")
     monkeypatch.setenv("LIVE_EMAIL_ENABLED", "false")
     from bb.config import get_settings
-    from bb.mail import build_adapter
+    from bb.mail import build_live_adapter
     with pytest.raises(RuntimeError, match="LIVE_EMAIL_ENABLED"):
-        build_adapter(get_settings())
+        build_live_adapter(get_settings())
     monkeypatch.setenv("LIVE_EMAIL_ENABLED", "true")
     with pytest.raises(RuntimeError, match="SMTP_HOST"):
-        build_adapter(get_settings())
+        build_live_adapter(get_settings())
+    assert get_settings().live_available is False
 
 
 def test_cron_requires_secret_when_configured(client, monkeypatch):

@@ -10,7 +10,7 @@ Upload a guest list → every guest is invited, chased and understood automatica
 pip install -r requirements-dev.txt
 uvicorn bb.api:app            # open http://127.0.0.1:8000
 ```
-Create event → upload `samples/BasilBrass_Input_Template.xlsx` → *Confirm* → on the event page use **Simulation tools** to type guest replies and **Jump to window close** to see reminders, escalation and the final report.
+Move the lantern with your mouse; open **create** → upload `samples/BasilBrass_Input_Template.xlsx` → *Confirm* → on the event page use **Simulation tools** to type guest replies and **Jump to window close** to see reminders, escalation and the final report.
 
 ### One-call API (no UI, no side effects)
 ```bash
@@ -19,10 +19,18 @@ curl -s -F file=@samples/BasilBrass_Input_Template.xlsx \
   http://127.0.0.1:8000/api/simulate | python -c "import sys,json;print(json.load(sys.stdin)['final_email'])"
 ```
 
-## Testing real email (SMTP/IMAP — no vendor API key needed)
-Sending uses plain **SMTP**, and reading replies uses **IMAP** (or an inbound webhook), so any mailbox works. With Gmail: turn on 2-step verification, create an *App password*, then set
-`EMAIL_PROVIDER=smtp`, `LIVE_EMAIL_ENABLED=true`, `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=587`, `SMTP_USERNAME`, `SMTP_PASSWORD` (the app password), `SMTP_FROM` (same address), `IMAP_HOST=imap.gmail.com`, `IMAP_USERNAME`, `IMAP_PASSWORD`, `CRON_SECRET`, `EMAIL_TEST_RECIPIENT` (your own address).
-Then `curl -X POST <url>/api/email/test` sends one test mail to you. Use a **separate deployment/local run** for this — keep the graded site on mock mode. The whole workflow over a real SMTP connection is covered by `tests/test_smtp_live_path.py`.
+## Real email through Gmail (same website, opt-in per event)
+On the Create screen a **"Send real emails"** box appears once Gmail is configured. Unticked = simulated (the default, and what automated graders get); ticked = real emails from your Gmail, replies read back from the same inbox and processed automatically.
+Guards: `LIVE_EMAIL_ENABLED` must be true, optional `LIVE_ACCESS_CODE`, max `LIVE_MAX_GUESTS_PER_EVENT` guests, `LIVE_DAILY_SEND_CAP` per 24 h, and live events cannot use the simulation tools.
+
+**Create the OAuth credentials (you must do this in your own Google account — about 10 min):**
+1. https://console.cloud.google.com → new project → *APIs & Services → Library* → enable **Gmail API**.
+2. *OAuth consent screen* → External → add your Gmail as a **test user**; then click **Publish app** (a "Testing" app's refresh token expires after 7 days; published-unverified is fine for your own account).
+3. *Credentials → Create credentials → OAuth client ID* → **Web application** → authorised redirect URI `https://developers.google.com/oauthplayground` → copy the **Client ID** and **Client secret**.
+4. https://developers.google.com/oauthplayground → ⚙ → tick *Use your own OAuth credentials* → paste them → in Step 1 enter scope `https://www.googleapis.com/auth/gmail.modify` → Authorize → *Exchange authorization code for tokens* → copy the **Refresh token**.
+5. In Vercel → Project → Settings → Environment Variables add: `LIVE_PROVIDER=gmail`, `LIVE_EMAIL_ENABLED=true`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN`, `GMAIL_SENDER` (your address), `CRON_SECRET` (random), `LIVE_ACCESS_CODE` (random), `EMAIL_TEST_RECIPIENT` (your address) → redeploy.
+6. Check: `curl -X POST https://<site>/api/email/test` should email you one test message.
+Plain SMTP/IMAP is also supported (`LIVE_PROVIDER=smtp` + `SMTP_*`/`IMAP_*`). The Gmail adapter is tested against a mocked Google API; the SMTP path against a real SMTP server — neither has run against your real account yet.
 
 ## What's inside
 `bb/` backend (FastAPI + SQLAlchemy) · `public/` UI · `tests/` (119 tests) · `eval/` AI evaluation sets · `alembic/` migrations · `docs/` PRD, architecture, DB schema, API, workflow, test plan, decisions, security, deployment, component map · `DEVELOPMENT_LOG.md`.
