@@ -60,7 +60,7 @@ class SmtpAdapter(EmailAdapter):
             raise TransientEmailError(type(exc).__name__) from exc
         return SendResult(provider="smtp", simulated=False, provider_message_id=msg.message_id)
 
-    def fetch_inbound(self, codes: list[str] | None = None) -> list[InboundEmail]:
+    def fetch_inbound(self, codes: list[str] | None = None, known: set | None = None) -> list[InboundEmail]:
         s = self.s
         if not codes or not (s.imap_host and s.imap_username and s.imap_password):
             return []                       # nothing active => never touch the mailbox

@@ -47,6 +47,11 @@ class FakeGoogle:
         if "/modify" in req.url.path:
             return httpx.Response(200, json={})
         mid = req.url.path.rsplit("/", 1)[-1]
+        if req.url.params.get("format") == "metadata":
+            own = mid.startswith("own")
+            hdrs = [{"name": "Subject", "value": "Re: [EV-01] Invitation"}, {"name": "From", "value": "Neha <neha@example.com>"},
+                    {"name": "Message-ID", "value": f"<{mid}@mail>"}] + ([{"name": "X-Basil-Brass", "value": "1"}] if own else [])
+            return httpx.Response(200, json={"id": mid, "labelIds": ["INBOX"] + ([] if mid.endswith("read") else ["UNREAD"]), "payload": {"headers": hdrs}})
         raw = f"From: Neha <neha@example.com>\r\nTo: rsvp@example.org\r\nSubject: Re: [EV-01] Invitation\r\nMessage-ID: <{mid}@mail>\r\n\r\nYes, with my wife".encode()
         return httpx.Response(200, json={"raw": base64.urlsafe_b64encode(raw).decode()})
 
@@ -103,6 +108,16 @@ def test_inbound_poll_parses_replies_and_marks_read():
     assert got[0].headers["_imap_num"] == "a1"
     a.mark_seen("a1")
     assert ("POST", "/gmail/v1/users/me/messages/a1/modify") in f.calls
+
+
+def test_already_read_replies_are_still_found_but_own_mail_and_duplicates_are_skipped():
+    f = FakeGoogle(inbox=["a1read", "own1", "a3"])
+    a = adapter(f)
+    seen = {m["id"]: m["verdict"] for m in a.inspect(["EV-01"], known={"<a3@mail>"})}
+    assert seen == {"a1read": "fetch", "own1": "own-outbound", "a3": "already-processed"}
+    got = a.fetch_inbound(["EV-01"], known={"<a3@mail>"})
+    assert [g.headers["_imap_num"] for g in got] == [""]                       # read mail is processed but not re-marked
+    assert not any("/modify" in c[1] for c in f.calls)
 
 
 def test_missing_credentials_refuse_to_start():
@@ -229,7 +244,7 @@ def test_poll_inbox_ignores_unrelated_mail_and_never_stores_it():
             self.asked = []
             self.marked = []
 
-        def fetch_inbound(self, codes=None):
+        def fetch_inbound(self, codes=None, known=None):
             self.asked.append(codes)
             return []
 

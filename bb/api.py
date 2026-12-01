@@ -512,6 +512,28 @@ def purge_unrelated_mail(authorization: str = Header(default=""), core: Core = D
     return {"deleted": res.rowcount}
 
 
+@app.get("/api/admin/inbox-check")
+def inbox_check(authorization: str = Header(default=""), core: Core = Depends(get_core)):
+    """Read-only diagnostic: which mails tied to live events does the poller see, and what would it do with them?"""
+    secret = core.settings.cron_secret
+    if not secret or not hmac.compare_digest(authorization.encode(), f"Bearer {secret}".encode()):
+        raise HTTPException(401, "Invalid or missing secret")
+    if not core.settings.live_available:
+        return {"live_available": False}
+    evs = core.session.execute(select(Event).where(Event.email_mode == "live")).scalars().all()
+    codes = [e.event_code for e in evs]
+    known = {r[0] for r in core.session.execute(select(EmailMessage.message_id).where(EmailMessage.direction == "IN"))}
+    adapter = core.adapter_for(None, True)
+    if not hasattr(adapter, "inspect"):
+        return {"codes": codes, "note": "provider has no inspect()"}
+    try:
+        seen = adapter.inspect(codes, known)
+    except Exception as exc:       # noqa: BLE001
+        return {"codes": codes, "error": f"{type(exc).__name__}: {exc}"[:300]}
+    return {"codes": codes, "known_inbound": len(known), "messages": [
+        {"labels": m["labels"], "subject": m["subject"][:80], "from": m["from"][:60], "verdict": m["verdict"]} for m in seen]}
+
+
 @app.api_route("/api/cron/tick", methods=["GET", "POST"])
 def cron_tick(authorization: str = Header(default=""), core: Core = Depends(get_core)):
     """Called by Vercel Cron (sends 'Authorization: Bearer $CRON_SECRET') or any external scheduler."""

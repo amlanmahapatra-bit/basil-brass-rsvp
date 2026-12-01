@@ -80,24 +80,52 @@ class GmailApiAdapter(EmailAdapter):
         raise PermanentEmailError(f"Gmail API {r.status_code}: {_reason(r)}")
 
     # ---- receive -----------------------------------------------------------
-    def fetch_inbound(self, codes: list[str] | None = None) -> list[InboundEmail]:
+    def _meta(self, msg_id: str) -> dict | None:
+        r = self._call("GET", f"/messages/{msg_id}", params={"format": "metadata",
+                       "metadataHeaders": ["Message-ID", "Subject", "From", "X-Basil-Brass"]})
+        if r.status_code != 200:
+            return None
+        j = r.json()
+        hdr = {h["name"].lower(): h["value"] for h in j.get("payload", {}).get("headers", [])}
+        return {"id": msg_id, "labels": j.get("labelIds", []), "subject": hdr.get("subject", ""), "from": hdr.get("from", ""),
+                "message_id": hdr.get("message-id", "").strip(), "own": "x-basil-brass" in hdr}
+
+    def inspect(self, codes: list[str] | None, known: set | None = None, limit: int = 25) -> list[dict]:
+        """Read-only: list mail tied to the given event codes (nothing else) and say what the poller would do with each."""
         if not codes:
-            return []                       # nothing active => never touch the mailbox
+            return []
         terms = " OR ".join(f'subject:"{c}"' for c in codes[:20])
-        r = self._call("GET", "/messages", params={"q": f"in:inbox is:unread newer_than:14d ({terms})", "maxResults": 10})
+        r = self._call("GET", "/messages", params={"q": f"in:inbox newer_than:7d ({terms})", "maxResults": limit})
         if r.status_code != 200:
             raise TransientEmailError(f"Gmail list {r.status_code}")
         wanted = [f"[{c}]".lower() for c in codes]
-        out: list[InboundEmail] = []
+        known = known or set()
+        out = []
         for item in r.json().get("messages", []):
-            g = self._call("GET", f"/messages/{item['id']}", params={"format": "raw"})
+            m = self._meta(item["id"])
+            if m is None:
+                continue
+            if not any(w in m["subject"].lower() for w in wanted):
+                m["verdict"] = "subject-mismatch"
+            elif m["own"]:
+                m["verdict"] = "own-outbound"
+            elif m["message_id"] and m["message_id"] in known:
+                m["verdict"] = "already-processed"
+            else:
+                m["verdict"] = "fetch"
+            out.append(m)
+        return out
+
+    def fetch_inbound(self, codes: list[str] | None = None, known: set | None = None) -> list[InboundEmail]:
+        out: list[InboundEmail] = []
+        for m in self.inspect(codes, known):
+            if m["verdict"] != "fetch" or len(out) >= 10:
+                continue
+            g = self._call("GET", f"/messages/{m['id']}", params={"format": "raw"})
             if g.status_code != 200:
                 continue
-            raw = base64.urlsafe_b64decode(g.json()["raw"] + "==")
-            inbound = _to_inbound(email.message_from_bytes(raw))
-            if not any(w in (inbound.subject or "").lower() for w in wanted):
-                continue                    # Gmail tokenises loosely; keep only exact [EVENT-ID] subjects
-            inbound.headers["_imap_num"] = item["id"]       # reuse the poller's 'mark seen' hook
+            inbound = _to_inbound(email.message_from_bytes(base64.urlsafe_b64decode(g.json()["raw"] + "==")))
+            inbound.headers["_imap_num"] = m["id"] if "UNREAD" in m["labels"] else ""      # only mark unread mail as read
             out.append(inbound)
         return out
 

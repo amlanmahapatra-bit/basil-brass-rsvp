@@ -98,7 +98,10 @@ def poll_inbox(core: Core, force: bool = False) -> int:
         return 0                            # no live event => the mailbox is never read
     adapter = core.adapter_for(None, True)
     n = 0
-    for m in adapter.fetch_inbound(codes)[:10]:
+    from ..models import EmailMessage
+    known = {r[0] for r in core.session.execute(select(EmailMessage.message_id).where(EmailMessage.direction == "IN"))}
+    core.session.commit()
+    for m in adapter.fetch_inbound(codes, known)[:10]:
         num = m.headers.pop("_imap_num", None)
         process_inbound(core, m)
         n += 1
