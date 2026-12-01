@@ -1,9 +1,11 @@
-"""Records a narrated-style screen walkthrough of the whole app (captions + visible cursor) with Playwright.
+"""Records a ~1 minute narrated walkthrough of the whole app (captions + visible cursor + AI voice).
 
 Runs the real app locally in simulation mode (no real email, nothing written to production).
 Usage:  python scripts/record_walkthrough.py [outdir]
-Outputs: walkthrough.mp4 (silent, with captions) and narration-script.md (what to say, with timestamps).
+Outputs: walkthrough.mp4 (AI voice, with captions) and narration-script.md (the lines, with timestamps, so you can re-record them in your own voice).
+Needs: ffmpeg, playwright (+chromium), gTTS (pip install gTTS) for the voice.
 """
+import base64
 import os
 import shutil
 import socket
@@ -54,16 +56,59 @@ OVERLAY = r"""
 """
 
 
+
+SCENES = [
+    (1, "Basil & Brass: upload a guest list, get a reliable headcount.",
+     "Basil and Brass: upload a guest list, get a reliable headcount without chasing anyone."),
+    (2, "Broken files are rejected with exact errors. A valid file shows a preview.",
+     "Broken Excel files are rejected with exact errors. A valid file shows a preview."),
+    (3, "One personalised invitation per guest; guests reply in their own words.",
+     "Each guest gets a personalised invitation and replies in their own words."),
+    (4, "AI reads each reply; business rules decide: plus-ones, VIP first, waitlist.",
+     "AI reads the replies, rules decide: plus-ones take seats, VIPs go first, and a full venue means a waitlist."),
+    (5, "Every guest's status, dietary needs and what the AI understood.",
+     "Every guest's status, dietary needs, and what the AI understood."),
+    (6, "Max two reminders. At the deadline a silent VIP alerts the host.",
+     "Reminders chase non-responders, twice at most. A silent VIP alerts the host."),
+    (7, "Final report: a line per guest, total headcount, dietary counts.",
+     "One final email: a line per guest, total headcount, dietary counts."),
+    (8, "Audited end to end. Real Gmail built in. 140+ tests. Live on Vercel.",
+     "Fully audited, with real Gmail sending, over one hundred forty tests, live on Vercel. Thank you."),
+]
+REPLIES = [("G001", "Yes! Bringing my wife, we are both vegetarian."), ("G002", "Yes, count me in. No dairy please."), ("G003", "Maybe, let me check."),
+           ("G005", "Yes, bringing two colleagues. One has a peanut allergy."), ("G006", "Yes, I'll be there!"),
+           ("G008", "Please don't email me again.")]
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
 
 
+def audio_len(path):
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", path],
+                         capture_output=True, text=True, check=True).stdout
+    return float(out.strip())
+
+
+def make_voice(tmp):
+    from gtts import gTTS
+    clips = []
+    for n, _title, say in SCENES:
+        raw, fast = os.path.join(tmp, f"v{n}_raw.mp3"), os.path.join(tmp, f"v{n}.mp3")
+        gTTS(say, lang="en", tld="co.in").save(raw)                 # AI voice (Google TTS, Indian-English)
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", raw, "-filter:a", "atempo=1.2", fast], check=True)
+        clips.append((fast, audio_len(fast)))
+    return clips
+
+
 def main():
     shutil.rmtree(OUT, ignore_errors=True)
     os.makedirs(OUT)
     tmp = tempfile.mkdtemp()
+    voice = make_voice(tmp)
+    print("voice seconds:", round(sum(d for _, d in voice), 1))
     bad = os.path.join(tmp, "bad.xlsx")
     good = os.path.join(tmp, "guests.xlsx")
     open(bad, "wb").write(make_xlsx(guests=[("G001", "Neha Joshi", "neha.joshi@example", "Yes"), ("G001", "", "x@example.com", "No")],
@@ -82,182 +127,148 @@ def main():
         except OSError:
             time.sleep(0.25)
     url = f"http://127.0.0.1:{port}"
-
-    scenes = []                      # (start_seconds, title, narration)
-    t0 = [0.0]
-
-    def scene(page, n, title, say):
-        scenes.append((time.time() - t0[0], n, title, say))
-        page.evaluate("([n, t]) => window.__cap(n, t)", [f"STEP {n}", title])
-
-    def pause(page, ms):
-        page.wait_for_timeout(ms)
-
-    def go(page, loc, ms=350):
-        box = loc.bounding_box()
-        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, steps=22)
-        page.wait_for_timeout(ms)
-
-    def click(page, loc):
-        go(page, loc)
-        loc.click()
-
-    def type_into(page, text):
-        page.click("#simBody")
-        page.keyboard.type(text, delay=38)
+    starts = {}
 
     exe = "/opt/pw-browsers/chromium" if os.path.exists("/opt/pw-browsers/chromium") else None
     args = ["--no-sandbox", "--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist",
             "--autoplay-policy=no-user-gesture-required"]
+    frames = []
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=exe, args=args) if exe else pw.chromium.launch(args=args)
-        ctx = browser.new_context(viewport={"width": W, "height": H}, record_video_dir=tmp, record_video_size={"width": W, "height": H})
+        ctx = browser.new_context(viewport={"width": W, "height": H})
         ctx.add_init_script(OVERLAY)
         page = ctx.new_page()
-        t0[0] = time.time()
         page.goto(url)
-        page.wait_for_function("window.__home && window.__home.state().still", timeout=60000)
-        page.mouse.move(640, 400)
+        page.wait_for_function("window.__home && window.__home.state().cached > 30", timeout=90000)   # hand ready before we record
+        page.mouse.move(640, 420)
+        cdp = ctx.new_cdp_session(page)
 
-        scene(page, 1, "Basil & Brass — upload a guest list, get a reliable headcount. The hand follows the cursor.",
-              "This is Basil & Brass, an RSVP automation tool for event hosts. The host uploads a guest list and gets a reliable headcount and dietary summary, without chasing a single guest. The 3D hand turns to face my cursor.")
-        page.wait_for_function("window.__home.state().cached > 20", timeout=60000)
-        for x in (60, 1220, 640):
-            page.mouse.move(x, 420, steps=45)
-            pause(page, 1300)
-        page.mouse.wheel(0, 900)
-        pause(page, 2200)
-        scene(page, 2, "About section — the stats are real totals from the database, not made-up numbers.",
-              "Further down, the About section counts up real totals from the database: events, guests invited and seats confirmed.")
-        pause(page, 3500)
-        page.mouse.wheel(0, -2500)
-        pause(page, 1200)
+        def on_frame(params):
+            frames.append((params["metadata"]["timestamp"], base64.b64decode(params["data"])))
+            try:
+                cdp.send("Page.screencastFrameAck", {"sessionId": params["sessionId"]})
+            except Exception:       # noqa: BLE001
+                pass
+        cdp.on("Page.screencastFrame", on_frame)
+        cdp.send("Page.startScreencast", {"format": "jpeg", "quality": 85, "maxWidth": W, "maxHeight": H, "everyNthFrame": 1})
 
-        scene(page, 3, "Step 1 — The host uploads the Excel template (Guests sheet + Event sheet).",
-              "Step one. The host clicks Get started and uploads the Excel template. It has a Guests sheet and an Event sheet with capacity, host email, reminder gap and RSVP window.")
-        click(page, page.get_by_role("link", name="Get started"))
+        def go(loc, steps=14, ms=150):
+            box = loc.bounding_box()
+            page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, steps=steps)
+            page.wait_for_timeout(ms)
+
+        def click(loc):
+            go(loc)
+            loc.click()
+
+        def begin(i):
+            n, title, _say = SCENES[i]
+            starts[n] = time.time()
+            page.evaluate("([n, t]) => window.__cap(n, t)", [f"STEP {n} / {len(SCENES)}", title])
+
+        def end(i, extra=0.35):
+            left = voice[i][1] + extra - (time.time() - starts[SCENES[i][0]])
+            if left > 0:
+                page.wait_for_timeout(int(left * 1000))
+
+        # 1 — hero
+        begin(0)
+        page.mouse.move(70, 420, steps=28); page.wait_for_timeout(300)
+        page.mouse.move(1210, 420, steps=45); page.wait_for_timeout(200)
+        page.mouse.move(640, 430, steps=20)
+        end(0)
+        # 2 — upload: bad file, then good file
+        begin(1)
+        click(page.get_by_role("link", name="Get started"))
         page.wait_for_selector("#file")
-        pause(page, 1500)
-
-        scene(page, 4, "A bad file is rejected with exact errors — and nothing is sent to any guest.",
-              "First, a broken file: invalid email, duplicate guest ID, missing name, zero capacity, missing host email. The app lists every problem with sheet, row and column, and sends nothing to guests.")
         page.set_input_files("#file", bad)
         page.get_by_text("This file cannot be used").wait_for()
-        pause(page, 5500)
-
-        scene(page, 5, "A valid file shows a preview — event details and the guest list — before anything is sent.",
-              "Now the corrected file. The app shows the event details and the full guest list for review. Capacity is only six seats, so waitlisting will matter. I confirm to start.")
+        page.wait_for_timeout(2200)
         page.set_input_files("#file", good)
         page.get_by_text("File is valid.").wait_for()
-        pause(page, 4500)
-        click(page, page.get_by_role("button", name="Confirm & start (simulation)"))
+        end(1)
+        # 3 — confirm -> invitations
+        begin(2)
+        click(page.get_by_role("button", name="Confirm & start (simulation)"))
         page.get_by_role("heading", name="Annual Client Dinner").wait_for()
-        pause(page, 2500)
-
-        scene(page, 6, "Every guest gets one personalised invitation (simulated here — clearly labelled, never faked as sent).",
-              "Every guest receives one personalised invitation, subject starting with the event ID. In this demo email is simulated, and the system labels it as simulated, never as sent.")
-        pause(page, 4000)
-
-        scene(page, 7, "Guests reply in their own words. AI reads each reply; deterministic rules decide the outcome.",
-              "Now guests reply in their own words. The AI only reads the language. Business rules decide what happens. Neha is a VIP bringing her wife, both vegetarian.")
-        replies = [("G001", "Yes! Bringing my wife, we are both vegetarian."), ("G002", "Yes, count me in. No dairy please."),
-                   ("G003", "Maybe, let me check my calendar."), ("G005", "Yes, I'll bring two colleagues. One has a peanut allergy."),
-                   ("G006", "Yes, I'll be there!"), ("G007", "Sorry, I can't make it."), ("G008", "Please don't email me again.")]
-        notes = {"G003": "A 'maybe' gets exactly one clarification email.", "G006": "The venue is full, so the whole party is waitlisted.",
-                 "G008": "Do-not-contact: this guest is never emailed again."}
-        for code, text in replies:
-            if code in notes:
-                scene(page, 7, notes[code], notes[code])
-            click(page, page.locator("#simGuest"))
+        end(2)
+        # 4 — replies
+        begin(3)
+        for code, text in REPLIES:
             page.select_option("#simGuest", code)
-            type_into(page, text)
-            pause(page, 500)
-            click(page, page.get_by_role("button", name="Send simulated reply"))
-            pause(page, 1800)
-
-        scene(page, 8, "Guest table: status, plus-ones, dietary needs, last reply, last email — all from the database.",
-              "The guest table shows each person's status, plus-ones, dietary requirements, their last reply and last email. Priya, who said maybe, has a clarification pending. Vikram is waitlisted. Karan will not be contacted again.")
-        click(page, page.locator("#view .tabs a", has_text="Guests"))
-        pause(page, 4500)
-        click(page, page.locator("tr", has_text="G001"))
-        pause(page, 1200)
-        scene(page, 8, "Click a guest to see exactly what the AI extracted from their email, and why.",
-              "Clicking a guest shows exactly what the AI extracted from their email, with confidence, and what the rules did with it. Everything is audited.")
-        pause(page, 4500)
+            page.click("#simBody")
+            page.keyboard.type(text, delay=7)
+            click(page.get_by_role("button", name="Send simulated reply"))
+            page.wait_for_timeout(750)
+        end(3)
+        # 5 — guest table + AI detail
+        begin(4)
+        click(page.locator("#view .tabs a", has_text="Guests"))
+        page.wait_for_timeout(1300)
+        click(page.locator("tr", has_text="G001"))
+        page.wait_for_timeout(1700)
         page.keyboard.press("Escape")
-
-        scene(page, 9, "Email activity: invitations, clarification, replies — every message is logged.",
-              "Email activity logs every message: invitations, the one clarification, and the guests' replies.")
-        click(page, page.locator("#view .tabs a", has_text="Email activity"))
-        pause(page, 4500)
-
-        scene(page, 10, "Time passes: reminders go to non-responders — maximum two — then the window closes.",
-              "Now time passes. In simulation I can advance the clock. Guests who have not replied get reminders, never more than two. Then the RSVP window closes.")
-        click(page, page.locator("#view .tabs a", has_text="Overview"))
-        pause(page, 1500)
-        click(page, page.get_by_role("button", name="+15 min"))
-        pause(page, 4000)
-        click(page, page.get_by_role("button", name="Jump to window close"))
+        end(4)
+        # 6 — reminders, window close, escalation
+        begin(5)
+        click(page.locator("#view .tabs a", has_text="Overview"))
+        click(page.get_by_role("button", name="Jump to window close"))
         page.get_by_text("COMPLETED").first.wait_for(timeout=60000)
-        pause(page, 2500)
-
-        scene(page, 11, "The window closed: the VIP who never replied triggers an ESCALATION to the host, and is not counted.",
-              "The window has closed. Arjun is a VIP who never replied, so the host gets an escalation email straight away, and he is not counted in the headcount.")
-        click(page, page.locator("#view .tabs a", has_text="Email activity"))
-        pause(page, 4500)
-
-        scene(page, 12, "Final report — one line per guest, total headcount, dietary counts — built from the database.",
-              "Finally, the host receives one final email. One line per guest with status and party size, the total headcount including plus-ones, and dietary counts for confirmed guests only. Capacity was never exceeded.")
-        click(page, page.locator("#view .tabs a", has_text="Final report"))
-        pause(page, 3500)
-        page.mouse.wheel(0, 650)
-        pause(page, 3500)
+        click(page.locator("#view .tabs a", has_text="Email activity"))
+        end(5)
+        # 7 — final report
+        begin(6)
+        click(page.locator("#view .tabs a", has_text="Final report"))
+        page.wait_for_timeout(1500)
+        page.mouse.wheel(0, 900)
+        page.wait_for_timeout(1700)
         page.mouse.wheel(0, 700)
-        pause(page, 4500)
-        page.mouse.wheel(0, -1500)
-        pause(page, 800)
-        with page.expect_download():
-            click(page, page.get_by_role("link", name="Download CSV"))
-        pause(page, 2000)
-
-        scene(page, 13, "Audit log: who was invited, what was sent, what the AI extracted, why someone was waitlisted.",
-              "The audit log records every decision: who was invited, what was sent, what the AI extracted, and why someone was waitlisted or escalated.")
-        click(page, page.locator("#view .tabs a", has_text="Audit log"))
-        pause(page, 4500)
-
-        scene(page, 14, "Dashboard — all events, guests, confirmed attendance, and events needing attention.",
-              "The dashboard summarises all events, guests, confirmed attendance, pending responses, waitlisted guests and anything needing attention.")
-        click(page, page.get_by_role("link", name="Dashboard"))
-        pause(page, 5000)
-
-        scene(page, 15, "Also built: real Gmail sending (OAuth, opt-in per event) with guards; 140+ automated tests; deployed on Vercel + Neon Postgres.",
-              "Beyond the demo: real email through the Gmail API with OAuth, opt-in per event with an access code and send caps. Over a hundred and forty automated tests, including concurrency and outage cases, and it is deployed on Vercel with a Neon Postgres database. Thank you.")
-        pause(page, 6500)
-        page.evaluate("() => window.__cap('', '')")
-        pause(page, 800)
-        ctx.close()
-        vid = page.video.path()
+        end(6)
+        # 8 — audit + dashboard
+        begin(7)
+        page.mouse.wheel(0, -2000)
+        click(page.locator("#view .tabs a", has_text="Audit log"))
+        page.wait_for_timeout(1500)
+        click(page.get_by_role("link", name="Dashboard"))
+        end(7, extra=1.0)
+        cdp.send("Page.stopScreencast")
         browser.close()
     srv.terminate()
     srv.wait(10)
 
-    webm = os.path.join(OUT, "walkthrough.webm")
-    shutil.copy(vid, webm)
+    # ---- video from screencast frames
+    t_first = frames[0][0]
+    fdir = os.path.join(tmp, "frames")
+    os.makedirs(fdir)
+    lines = []
+    for i, (t, data) in enumerate(frames):
+        fn = os.path.join(fdir, f"{i:06d}.jpg")
+        open(fn, "wb").write(data)
+        dur = (frames[i + 1][0] - t) if i + 1 < len(frames) else 0.8
+        lines.append(f"file '{fn}'\nduration {max(dur, 0.001):.4f}")
+    lines.append(f"file '{os.path.join(fdir, f'{len(frames) - 1:06d}.jpg')}'")
+    lst = os.path.join(tmp, "frames.txt")
+    open(lst, "w").write("\n".join(lines))
+    silent = os.path.join(tmp, "silent.mp4")
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", lst, "-vf", "fps=30,format=yuv420p",
+                    "-c:v", "libx264", "-crf", "24", "-preset", "medium", silent], check=True)
+    # ---- mix the voice lines in at each scene's start
+    offsets = [max(0.0, starts[n] - t_first) for n, _t, _s in SCENES]
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", silent] + sum([["-i", v[0]] for v in voice], [])
+    fc = ";".join(f"[{i + 1}:a]adelay={int(o * 1000)}|{int(o * 1000)}[a{i}]" for i, o in enumerate(offsets))
+    fc += ";" + "".join(f"[a{i}]" for i in range(len(offsets))) + f"amix=inputs={len(offsets)}:normalize=0[aout]"
     mp4 = os.path.join(OUT, "walkthrough.mp4")
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", webm, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "24", "-preset", "medium",
-                    "-movflags", "+faststart", "-r", "30", mp4], check=True)
-    os.remove(webm)
+    subprocess.run(cmd + ["-filter_complex", fc, "-map", "0:v", "-map", "[aout]", "-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
+                          "-movflags", "+faststart", "-shortest", mp4], check=True)
 
-    def ts(s):
-        return f"{int(s // 60)}:{int(s % 60):02d}"
+    def ts(x):
+        return f"{int(x // 60)}:{int(x % 60):02d}"
     with open(os.path.join(OUT, "narration-script.md"), "w") as f:
-        f.write("# Narration script (record this in YOUR OWN voice over walkthrough.mp4)\n\n"
-                "The rubric asks for a demo \"explained in your own voice\". The video has on-screen captions; read the lines below, "
-                "roughly at these times. Speak naturally, in your own words if you prefer.\n\n")
-        last = None
-        for start, n, title, say in scenes:
-            f.write(f"**[{ts(start)}] Step {n}** — {say}\n\n")
-    print("done", mp4, "scenes:", len(scenes))
+        f.write("# Narration script\n\nThe video's voice is AI-generated (Google TTS). To use your own voice instead, record these lines "
+                "over the video at roughly these times.\n\n")
+        for (n, title, say), o in zip(SCENES, offsets):
+            f.write(f"**[{ts(o)}] Step {n}** - {say}\n\n")
+    print("done", mp4, "duration", round(audio_len(mp4), 1), "s, frames", len(frames))
 
 
 if __name__ == "__main__":
