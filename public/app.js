@@ -272,7 +272,7 @@ async function audit(code) {
 (async function boot() {
   try {
     CONFIG = (await api("/config")).body;
-    $("#modeBadge").innerHTML = `<b>${CONFIG.live_email_enabled ? "LIVE email" : "Simulation mode"}</b>${esc(CONFIG.notice)}<br>Interpreter: ${esc(CONFIG.interpreter)}${CONFIG.ephemeral_storage ? "<br><b>Storage is temporary on this deployment.</b>" : ""}`;
+    $("#modeBadge").innerHTML = `<b>${CONFIG.live_email_enabled ? "LIVE email" : "Simulation mode"}</b>${CONFIG.live_email_enabled ? "real emails are being sent" : "no real email is sent"} · interpreter: ${esc(CONFIG.interpreter)}${CONFIG.ephemeral_storage ? `<br><span style="color:var(--bad)">Storage is temporary on this deployment.</span>` : ""}`;
   } catch { $("#modeBadge").textContent = "API unreachable"; }
   route();
 })();

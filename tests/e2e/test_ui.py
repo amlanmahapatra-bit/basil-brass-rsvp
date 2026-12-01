@@ -61,7 +61,7 @@ def test_full_user_journey(server):
     with sync_playwright() as pw:
         exe = os.environ.get("CHROMIUM_PATH") or ("/opt/pw-browsers/chromium" if os.path.exists("/opt/pw-browsers/chromium") else None)
         b = pw.chromium.launch(executable_path=exe, args=["--no-sandbox"]) if exe else pw.chromium.launch()
-        page = b.new_page(viewport={"width": 1360, "height": 900}, device_scale_factor=1)
+        page = b.new_page(viewport={"width": 1360, "height": 900}, device_scale_factor=1, color_scheme=os.environ.get("E2E_SCHEME", "light"))
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
 
