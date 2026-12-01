@@ -41,7 +41,7 @@ def make_xlsx(guests=None, event=None, drop=(), guest_header=None, event_header=
 class Env:
     """A fully isolated in-memory system: DB + mock mail + rules interpreter, with a controllable clock."""
 
-    def __init__(self, tmp_path=None, interpreter=None):
+    def __init__(self, tmp_path=None, interpreter=None, adapter=None):
         import tempfile
         self._dir = tempfile.mkdtemp(prefix="bbtest")
         pg = os.environ.get("TEST_DATABASE_URL")
@@ -59,7 +59,7 @@ class Env:
             from sqlalchemy import create_engine
             self.reader_engine = create_engine(f"sqlite:///{tmp_path or self._dir}/t.db", connect_args={"timeout": 5})
             self.reader = sessionmaker(self.reader_engine, expire_on_commit=False)
-        self.adapter = MockAdapter()
+        self.adapter = adapter or MockAdapter()
         self.interpreter = interpreter or Interpreter(None)
         self.t0 = datetime(2026, 12, 1, 10, 0, 0)
 

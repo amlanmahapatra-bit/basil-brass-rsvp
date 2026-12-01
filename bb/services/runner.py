@@ -6,7 +6,7 @@ from ..mail.base import InboundEmail
 from ..models import Event, Guest
 from sqlalchemy import select
 from .core import Core, BusinessError
-from .events import create_event, launch_event, record_upload
+from .events import create_or_replace_event, launch_event, record_upload
 from .inbound import process_inbound
 from .jobs import process_jobs
 from .scheduler import tick
@@ -38,13 +38,13 @@ def submit_upload(core: Core, data: bytes, filename: str, launch: bool, real_now
         if queued:
             process_jobs(core, real_now)
         return {"created": False, "validation": res.to_dict(), "host_notified": queued}
-    ev = create_event(core, res, filename)
+    ev, replaced = create_or_replace_event(core, res, filename)
     core.session.commit()
     if launch:
         launch_event(core, ev.id, real_now)
         core.session.commit()
         tick(core, real_now)
-    return {"created": True, "validation": res.to_dict(), "event_id": ev.id, "event_code": ev.event_code, "launched": launch}
+    return {"created": True, "validation": res.to_dict(), "event_id": ev.id, "event_code": ev.event_code, "launched": launch, "replaced_existing": replaced}
 
 
 def inbound_from_guest(core: Core, event_id: int, guest_id: int, body: str, at: datetime | None = None,

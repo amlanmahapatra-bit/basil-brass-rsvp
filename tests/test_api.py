@@ -62,10 +62,18 @@ def test_invalid_uploads_return_exact_errors_and_keep_running(client):
     assert client.get("/api/health").status_code == 200
 
 
-def test_duplicate_event_upload_rejected(client):
+def test_reuploading_same_event_replaces_it(client):
     assert upload(client).status_code == 201
-    r = upload(client)
-    assert r.status_code == 409 and r.json()["error"]["code"] == "DUPLICATE_EVENT"
+    client.post("/api/events/EV-01/simulate-reply", json={"guest_code": "G001", "body": "Yes, bringing my wife"})
+    assert client.get("/api/events/EV-01").json()["counts"]["headcount"] == 2
+    v = client.post("/api/uploads/validate", files={"file": ("t.xlsx", open(SAMPLE, "rb").read())}).json()
+    assert v["ok"] is True and any(w["code"] == "WILL_REPLACE_EVENT" for w in v["warnings"])
+    for _ in range(3):
+        r = upload(client)
+        assert r.status_code == 201 and r.json()["replaced_existing"] is True
+    assert len(client.get("/api/events").json()) == 1
+    assert client.get("/api/events/EV-01").json()["counts"]["headcount"] == 0       # fresh start
+    assert len(client.get("/api/events/EV-01/emails").json()["emails"]) == 1        # only the new invitation
 
 
 def test_oversized_upload_rejected(client, monkeypatch):
@@ -179,3 +187,14 @@ def test_csv_export_neutralises_formula_injection(client):
 def test_error_responses_never_leak_internals(client):
     r = client.get("/api/events/EV-01%27%3B--")
     assert r.status_code == 404 and "Traceback" not in r.text and "sqlalchemy" not in r.text.lower()
+
+
+def test_email_test_endpoint_is_safe_and_honest_in_mock_mode(client, monkeypatch):
+    r = client.post("/api/email/test")
+    assert r.status_code == 400 and r.json()["error"]["code"] == "NOT_CONFIGURED"        # no recipient => refuses
+    monkeypatch.setenv("EMAIL_TEST_RECIPIENT", "me@example.com")
+    r = client.post("/api/email/test")
+    assert r.status_code == 200 and r.json()["simulated"] is True and r.json()["sent"] is False   # never claims delivery
+    assert client.post("/api/email/test", json={"to": "victim@x.com"}).json()["to"] == "me@example.com"   # recipient cannot be chosen by caller
+    cfg = client.get("/api/config").json()
+    assert cfg["smtp_configured"] is False and cfg["email_test_available"] is True

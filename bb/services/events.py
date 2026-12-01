@@ -1,6 +1,6 @@
 from __future__ import annotations
 from datetime import datetime, timedelta
-from sqlalchemy import select, func
+from sqlalchemy import select, func, delete
 from ..excel_validation import ValidationResult
 from ..models import Event, Guest, UploadAttempt
 from .core import Core, BusinessError
@@ -18,12 +18,29 @@ def record_upload(core: Core, filename: str, res: ValidationResult) -> None:
 
 
 def create_event(core: Core, res: ValidationResult, filename: str) -> Event:
+    ev, _ = create_or_replace_event(core, res, filename)
+    return ev
+
+
+def create_or_replace_event(core: Core, res: ValidationResult, filename: str) -> tuple[Event, bool]:
     if not res.ok or res.event is None:
         raise BusinessError("Workbook failed validation", "VALIDATION_FAILED", 422)
     pe = res.event
-    if get_event_by_code(core, pe.event_code):
-        raise BusinessError(f"An event with ID '{pe.event_code}' already exists. Event IDs must be unique.",
-                            "DUPLICATE_EVENT", 409)
+    existing = get_event_by_code(core, pe.event_code)
+    replaced = False
+    if existing is not None:
+        # Re-uploading an event ID replaces the old event (so test runs can be repeated). The one exception: an
+        # ACTIVE event that really sent live email is never overwritten - its guests have been contacted.
+        if existing.email_mode == "smtp" and existing.status == "ACTIVE":
+            raise BusinessError(f"Event '{pe.event_code}' is running with live email and cannot be replaced. "
+                                "Use a different event ID.", "DUPLICATE_EVENT", 409)
+        old = (existing.id, existing.status, existing.name)
+        core.session.execute(delete(Event).where(Event.id == existing.id))   # DB-level ON DELETE CASCADE
+        core.session.flush()
+        core.session.expire_all()
+        core.audit(None, None, "HOST", "EVENT_REPLACED", event_code=pe.event_code, old_event_id=old[0],
+                   old_status=old[1], old_name=old[2], filename=filename)
+        replaced = True
     ev = Event(event_code=pe.event_code, name=pe.name, venue_capacity=pe.venue_capacity, host_email=pe.host_email,
                reminder_gap_minutes=pe.reminder_gap_minutes, rsvp_window_minutes=pe.rsvp_window_minutes,
                status="DRAFT", source_filename=filename[:300], email_mode=core.settings.email_provider)
@@ -35,7 +52,7 @@ def create_event(core: Core, res: ValidationResult, filename: str) -> Event:
     core.audit(ev.id, None, "HOST", "EVENT_CREATED", guests=len(res.guests), capacity=pe.venue_capacity,
                filename=filename, mode=core.settings.email_provider)
     core.session.flush()
-    return ev
+    return ev, replaced
 
 
 def launch_event(core: Core, event_id: int, real_now: datetime | None = None) -> Event:

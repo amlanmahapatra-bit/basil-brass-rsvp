@@ -44,7 +44,8 @@ class SmtpAdapter(EmailAdapter):
                 srv = smtplib.SMTP_SSL(self.s.smtp_host, self.s.smtp_port, timeout=30, context=ctx)
             else:
                 srv = smtplib.SMTP(self.s.smtp_host, self.s.smtp_port, timeout=30)
-                srv.starttls(context=ctx)
+                if self.s.smtp_starttls:
+                    srv.starttls(context=ctx)
             with srv:
                 srv.login(self.s.smtp_username, self.s.smtp_password)
                 srv.send_message(m)

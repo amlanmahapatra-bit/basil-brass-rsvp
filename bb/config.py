@@ -29,6 +29,8 @@ class Settings:
     smtp_password: str
     smtp_from: str
     smtp_use_ssl: bool
+    smtp_starttls: bool
+    email_test_recipient: str
     imap_host: str
     imap_port: int
     imap_username: str
@@ -79,6 +81,8 @@ class Settings:
             smtp_password=os.environ.get("SMTP_PASSWORD", ""),
             smtp_from=os.environ.get("SMTP_FROM", ""),
             smtp_use_ssl=_bool("SMTP_USE_SSL", False),
+            smtp_starttls=_bool("SMTP_STARTTLS", True),
+            email_test_recipient=os.environ.get("EMAIL_TEST_RECIPIENT", "").strip(),
             imap_host=os.environ.get("IMAP_HOST", ""),
             imap_port=_int("IMAP_PORT", 993),
             imap_username=os.environ.get("IMAP_USERNAME", ""),

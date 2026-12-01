@@ -1,6 +1,6 @@
 """Business-rule scenarios (numbers refer to the required test list in the brief)."""
 import re
-from sqlalchemy import select
+from sqlalchemy import select, func
 from bb.models import (AuditLog, EmailJob, EmailMessage, Event, Guest, RsvpResponse, VipEscalation, WaitlistRecord)
 from conftest import Env, guests_n, make_xlsx
 
@@ -428,11 +428,38 @@ def test_validation_failure_without_usable_host_sends_no_email(env):
     assert out["created"] is False and out["host_notified"] is False and env.adapter.deliveries == []
 
 
-def test_duplicate_event_id_rejected(env):
+def test_reupload_of_same_event_id_replaces_the_old_event(env):
+    from bb.services.runner import submit_upload
+    core = env.launch(guests_n(2))
+    env.reply(core, "G001", "Yes, bringing my wife", 3)
+    old_id = env.event_id
+    out = submit_upload(core, make_xlsx(guests=guests_n(3), event=["EV-01", "Annual Client Dinner v2", 9, "host@example.com", 15, 45]),
+                        "again.xlsx", True, env.t(5))
+    assert out["created"] is True and out["replaced_existing"] is True
+    core.session.commit()
+    evs = core.session.execute(select(Event)).scalars().all()
+    assert len(evs) == 1 and evs[0].name.endswith("v2") and evs[0].venue_capacity == 9
+    guests = core.session.execute(select(Guest)).scalars().all()
+    assert len(guests) == 3 and {g.status for g in guests} == {"INVITED"}          # fresh start, no stale replies
+    assert core.session.execute(select(func.count()).select_from(RsvpResponse)).scalar() == 0
+    # the new event is fully functional
+    env.event_id = evs[0].id
+    env.reply(core, "G003", "Yes", 6)
+    assert env.guest(core, "G003").status == "ATTENDING"
+    assert env.sent("INVITATION", "g3@example.com")
+    # repeating it again keeps working
+    for i in range(3):
+        assert submit_upload(core, make_xlsx(guests=guests_n(2), event=EV), "x.xlsx", True, env.t(10 + i))["replaced_existing"] is True
+        core.session.commit()
+    assert len(core.session.execute(select(Event)).scalars().all()) == 1
+
+
+def test_active_live_event_is_never_replaced(env):
     from bb.services.runner import submit_upload
     from bb.services.core import BusinessError
     import pytest
     core = env.launch(guests_n(1))
+    ev = core.session.get(Event, env.event_id); ev.email_mode = "smtp"; core.session.commit()
     with pytest.raises(BusinessError) as e:
         submit_upload(core, make_xlsx(guests=guests_n(1), event=EV), "again.xlsx", True, env.t(1))
     assert e.value.code == "DUPLICATE_EVENT"

@@ -31,3 +31,4 @@
 | Duplicate guest emails | Allowed with a warning; replies are matched by thread. If neither thread nor anything else disambiguates, the reply is quarantined. | 🟡 |
 | Never contact the caterer | Structurally enforced: the only recipients the system can compute are guest emails and `host_email`. Tested. | ✅ |
 | Access control | **No login by default** because the assessment says a login wall scores 0. `AUTH_MODE=token` is available. Do not upload real guest data to a public demo. | 🟡 (see SECURITY.md) |
+| Re-uploading an existing event ID | **Replaces** the old event (all its guests, emails, replies are deleted and the new file starts fresh), so test runs can be repeated. Exception: an event that is ACTIVE with *live* email is never replaced (409), because its guests have been contacted. The validate step shows a `WILL_REPLACE_EVENT` warning. | 🟡 (owner chose replace) |

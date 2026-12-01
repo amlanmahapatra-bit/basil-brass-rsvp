@@ -198,9 +198,33 @@ def config():
     ephemeral = s.database_url.startswith("sqlite") and bool(os.environ.get("VERCEL"))
     return {"email_provider": s.email_provider, "live_email_enabled": s.live_sending, "simulation_mode": s.is_mock,
             "interpreter": "anthropic" if s.llm_provider == "anthropic" else "rules", "auth_mode": s.auth_mode,
+            "smtp_configured": bool(s.smtp_host and s.smtp_username and s.smtp_password and s.smtp_from),
+            "imap_configured": bool(s.imap_host and s.imap_username and s.imap_password),
+            "webhook_configured": bool(s.inbound_webhook_secret), "email_test_available": bool(s.email_test_recipient),
             "max_upload_bytes": s.max_upload_bytes, "ephemeral_storage": ephemeral,
             "notice": ("Mock email mode: no real email is sent; messages are recorded as SIMULATED." if s.is_mock else
                        "LIVE email mode is active." if s.live_sending else "SMTP configured but not activated.")}
+
+
+@app.post("/api/email/test", dependencies=[Depends(require_auth)])
+def email_test(core: Core = Depends(get_core)):
+    """Send ONE test message through the configured provider to EMAIL_TEST_RECIPIENT (never to anyone else).
+    In mock mode nothing leaves the system and the response says so."""
+    import uuid
+    from .mail.base import OutboundEmail, TransientEmailError, PermanentEmailError
+    to = core.settings.email_test_recipient
+    if not to:
+        raise BusinessError("Set EMAIL_TEST_RECIPIENT to the address that should receive the test message.", "NOT_CONFIGURED", 400)
+    domain = (core.settings.smtp_from.rsplit("@", 1)[-1].strip(" >") if core.settings.smtp_from else "") or "basilbrass.local"
+    msg = OutboundEmail(to=to, subject="[TEST] Basil & Brass email check",
+                        body="This is a test message from the Basil & Brass RSVP Desk.\n\nIf you can read this, outbound email is working. "
+                             "No guest was contacted.\n", message_id=f"<test-{uuid.uuid4().hex}@{domain}>", from_addr=core.settings.smtp_from)
+    try:
+        res = core.adapter.send(msg)
+    except (TransientEmailError, PermanentEmailError) as exc:
+        return JSONResponse({"sent": False, "provider": core.adapter.name, "error": str(exc)[:300]}, status_code=502)
+    return {"sent": not res.simulated, "simulated": res.simulated, "provider": res.provider, "to": to,
+            "note": "SIMULATED: mock mode, nothing was delivered." if res.simulated else f"Delivered to the SMTP server for {to}."}
 
 
 @app.post("/api/simulate", dependencies=[Depends(require_auth)])
@@ -227,10 +251,12 @@ async def validate_only(file: UploadFile | None = File(default=None), core: Core
     data, name = await _read_upload(file, core.settings.max_upload_bytes)
     res = runner.validate_upload(core, data, name)
     out = res.to_dict()
-    if res.ok and res.event and get_event_by_code(core, res.event.event_code):
-        out["ok"] = False
-        out["errors"].append({"code": "DUPLICATE_EVENT", "sheet": "Event", "row": 2, "column": "event_id",
-                              "message": f"An event with ID '{res.event.event_code}' already exists. Event IDs must be unique."})
+    if res.ok and res.event:
+        old = get_event_by_code(core, res.event.event_code)
+        if old is not None:
+            out["warnings"].append({"code": "WILL_REPLACE_EVENT", "sheet": "Event", "row": 2, "column": "event_id",
+                                    "message": f"An event with ID '{res.event.event_code}' already exists ({old.status}). "
+                                               "Confirming will replace it with this upload."})
     out["host_email_hint"] = res.host_email_hint
     return out
 

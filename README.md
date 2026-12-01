@@ -19,6 +19,11 @@ curl -s -F file=@samples/BasilBrass_Input_Template.xlsx \
   http://127.0.0.1:8000/api/simulate | python -c "import sys,json;print(json.load(sys.stdin)['final_email'])"
 ```
 
+## Testing real email (SMTP/IMAP — no vendor API key needed)
+Sending uses plain **SMTP**, and reading replies uses **IMAP** (or an inbound webhook), so any mailbox works. With Gmail: turn on 2-step verification, create an *App password*, then set
+`EMAIL_PROVIDER=smtp`, `LIVE_EMAIL_ENABLED=true`, `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=587`, `SMTP_USERNAME`, `SMTP_PASSWORD` (the app password), `SMTP_FROM` (same address), `IMAP_HOST=imap.gmail.com`, `IMAP_USERNAME`, `IMAP_PASSWORD`, `CRON_SECRET`, `EMAIL_TEST_RECIPIENT` (your own address).
+Then `curl -X POST <url>/api/email/test` sends one test mail to you. Use a **separate deployment/local run** for this — keep the graded site on mock mode. The whole workflow over a real SMTP connection is covered by `tests/test_smtp_live_path.py`.
+
 ## What's inside
 `bb/` backend (FastAPI + SQLAlchemy) · `public/` UI · `tests/` (119 tests) · `eval/` AI evaluation sets · `alembic/` migrations · `docs/` PRD, architecture, DB schema, API, workflow, test plan, decisions, security, deployment, component map · `DEVELOPMENT_LOG.md`.
 
