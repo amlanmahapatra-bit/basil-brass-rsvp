@@ -82,6 +82,8 @@ def process_inbound(core: Core, m: InboundEmail, real_now: datetime | None = Non
     if s.execute(select(EmailMessage.id).where(EmailMessage.direction == "IN", EmailMessage.message_id == mid)).first():
         return {"status": "DUPLICATE", "message_id": mid}
     sender = (m.from_addr or "").strip().lower()
+    if s.execute(select(EmailMessage.id).where(EmailMessage.direction == "OUT", EmailMessage.message_id == mid)).first():
+        return _store(core, m, mid, None, None, "IGNORED", "", "our own outbound message seen in the inbox", real_now)
 
     if is_auto_reply(m.subject, m.headers):
         return _store(core, m, mid, None, None, "IGNORED", "", "auto-reply / bounce ignored", real_now)

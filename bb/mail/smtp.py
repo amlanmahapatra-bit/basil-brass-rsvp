@@ -34,6 +34,7 @@ class SmtpAdapter(EmailAdapter):
         m["Message-ID"] = msg.message_id
         m["Date"] = formatdate(localtime=False)
         m["Auto-Submitted"] = "no"
+        m["X-Basil-Brass"] = "1"            # lets the inbox poller ignore our own outbound mail
         if msg.in_reply_to:
             m["In-Reply-To"] = msg.in_reply_to
             m["References"] = msg.references or msg.in_reply_to
@@ -113,4 +114,4 @@ def _to_inbound(m: email.message.Message) -> InboundEmail:
         message_id=(m["Message-ID"] or "").strip(), from_addr=parseaddr(m["From"] or "")[1].lower(),
         to_addr=parseaddr(m["To"] or "")[1].lower(), subject=str(m["Subject"] or ""), body=body,
         in_reply_to=(m["In-Reply-To"] or "").strip(), references=(m["References"] or "").strip(), date=date,
-        headers={k: str(v) for k, v in m.items() if k.lower() in ("auto-submitted", "precedence", "x-autoreply", "x-autorespond")})
+        headers={k: str(v) for k, v in m.items() if k.lower() in ("auto-submitted", "precedence", "x-autoreply", "x-autorespond", "x-basil-brass")})

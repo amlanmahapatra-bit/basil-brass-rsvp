@@ -480,3 +480,15 @@ def test_audit_trail_records_decisions(env):
     assert resp and resp[0].extraction["attendance"] == "ATTENDING"             # AI output stored for audit
     raw = core.session.execute(select(EmailMessage).where(EmailMessage.direction == "IN")).scalars().first()
     assert raw.body == "Yes"                                                    # original email preserved
+
+
+def test_own_outbound_mail_in_the_inbox_is_never_treated_as_a_guest_reply(env):
+    """Host == guest == sender mailbox: the invitation itself shows up unread in the inbox."""
+    core = env.launch(guests_n(1))
+    r = env.reply(core, "G001", "Dear Guest 1, You are invited ... Are you attending?", 3, headers={"X-Basil-Brass": "1"})
+    assert r["status"] == "IGNORED" and env.guest(core, "G001").status == "INVITED"
+    from bb.models import EmailMessage
+    out = core.session.execute(select(EmailMessage).where(EmailMessage.direction == "OUT")).scalars().first()
+    r = env.reply(core, "G001", "anything", 4, message_id=out.message_id)       # provider echoes our Message-ID
+    assert r["status"] == "IGNORED" and env.guest(core, "G001").status == "INVITED"
+    assert env.sent("CLARIFICATION") == []

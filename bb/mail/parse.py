@@ -41,6 +41,8 @@ def is_auto_reply(subject: str, headers: dict | None) -> bool:
         return True
     if h.get("precedence") in ("bulk", "junk", "list"):
         return True
+    if "x-basil-brass" in h:                 # our own outbound message (e.g. host == guest mailbox)
+        return True
     if "x-autoreply" in h or "x-autorespond" in h:
         return True
     return bool(AUTO_SUBJECT.match(subject or ""))

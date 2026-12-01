@@ -66,6 +66,7 @@ class GmailApiAdapter(EmailAdapter):
         m["Subject"] = _clean_header(msg.subject)
         m["Message-ID"] = msg.message_id
         m["Date"] = formatdate(localtime=False)
+        m["X-Basil-Brass"] = "1"            # lets the inbox poller ignore our own outbound mail
         if msg.in_reply_to:
             m["In-Reply-To"] = msg.in_reply_to
             m["References"] = msg.references or msg.in_reply_to
