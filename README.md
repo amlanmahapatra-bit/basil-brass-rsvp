@@ -10,7 +10,7 @@ Upload a guest list → every guest is invited, chased and understood automatica
 pip install -r requirements-dev.txt
 uvicorn bb.api:app            # open http://127.0.0.1:8000
 ```
-Move the lantern with your mouse; open **create** → upload `samples/BasilBrass_Input_Template.xlsx` → *Confirm* → on the event page use **Simulation tools** to type guest replies and **Jump to window close** to see reminders, escalation and the final report.
+Move your mouse over the hero (the hand turns to face it); click **Get started** → upload `samples/BasilBrass_Input_Template.xlsx` → *Confirm* → on the event page use **Simulation tools** to type guest replies and **Jump to window close** to see reminders, escalation and the final report.
 
 ### One-call API (no UI, no side effects)
 ```bash

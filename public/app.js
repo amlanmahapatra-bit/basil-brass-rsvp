@@ -44,33 +44,30 @@ const empty = (t) => `<div class="empty">${esc(t)}</div>`;
 const countdown = (s) => s == null ? "" : s <= 0 ? "closing…" : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s left`;
 
 /* ---------- routing ---------- */
-const panel = $("#panel");
+const homeEl = $("#home"), appEl = $("#app");
 function route() {
   clearInterval(timer);
+  if (location.hash && !location.hash.startsWith("#/")) return;       // in-page anchors (#about, #content) are not routes
   const h = location.hash.replace(/^#/, "") || "/";
   const parts = h.split("/").filter(Boolean);
-  const open = parts.length > 0;
-  panel.hidden = !open;
-  document.documentElement.classList.toggle("panel-open", open);
-  if (!open) { view.innerHTML = ""; markNav(null); return; }          // "#/" = the lantern scene only
-  panel.scrollTop = 0;
+  const isApp = parts.length > 0;
+  document.documentElement.classList.toggle("route-app", isApp);
+  appEl.hidden = !isApp;
+  window.scrollTo(0, 0);
+  if (!isApp) { view.innerHTML = ""; if (window.__home) { window.__home.refresh(); setTimeout(window.__home.remeasure, 50); } return; }
   if (parts[0] === "e" && parts[1]) {
     const code = decodeURIComponent(parts[1]);
     sessionStorageSet("bb_last_event", code);
-    markNav(parts[2] || "overview");
     loadNav();
     const tab = parts[2] || "overview";
     return ({ overview, guests, emails, report, audit }[tab] || overview)(code);
   }
   loadNav();
-  if (parts[0] === "create") { markNav("create"); return createEvent(); }
-  if (parts[0] === "events") { markNav("events"); return dashboard(); }
+  if (parts[0] === "create") return createEvent();
+  if (parts[0] === "events") return dashboard();
   view.innerHTML = empty("Page not found.");
 }
-function markNav(tab) {
-  document.querySelectorAll(".nav a").forEach((a) => a.classList.toggle("on", a.dataset.act === (tab === "overview" ? "events" : tab)));
-}
-// nav words that need an event (guests/emails/report/audit) open the event you were last looking at
+// menu rows 03/04 open the event you were last looking at
 async function currentEvent() {
   const m = location.hash.match(/^#\/e\/([^/]+)/);
   if (m) return decodeURIComponent(m[1]);
@@ -81,13 +78,13 @@ async function currentEvent() {
     return list.length ? list[0].event_code : null;
   } catch { return last; }
 }
-document.querySelectorAll(".nav a").forEach((a) => a.addEventListener("click", async (ev) => {
-  const act = a.dataset.act;
+document.querySelectorAll("#menu a[data-m]").forEach((a) => a.addEventListener("click", async (ev) => {
+  const act = a.dataset.m;
   if (act === "events" || act === "create") return;                  // plain hash links
   ev.preventDefault();
   const code = await currentEvent();
   if (!code) { toast("Create an event first"); location.hash = "#/create"; return; }
-  location.hash = "#/e/" + encodeURIComponent(code) + (act === "guests" || act === "emails" || act === "report" || act === "audit" ? "/" + act : "");
+  location.hash = "#/e/" + encodeURIComponent(code) + "/" + act;
 }));
 window.addEventListener("hashchange", route);
 
