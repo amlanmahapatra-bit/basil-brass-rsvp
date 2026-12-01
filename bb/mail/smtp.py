@@ -60,22 +60,26 @@ class SmtpAdapter(EmailAdapter):
             raise TransientEmailError(type(exc).__name__) from exc
         return SendResult(provider="smtp", simulated=False, provider_message_id=msg.message_id)
 
-    def fetch_inbound(self) -> list[InboundEmail]:
+    def fetch_inbound(self, codes: list[str] | None = None) -> list[InboundEmail]:
         s = self.s
-        if not (s.imap_host and s.imap_username and s.imap_password):
-            return []
+        if not codes or not (s.imap_host and s.imap_username and s.imap_password):
+            return []                       # nothing active => never touch the mailbox
         out: list[InboundEmail] = []
         try:
             box = imaplib.IMAP4_SSL(s.imap_host, s.imap_port, timeout=30)
             box.login(s.imap_username, s.imap_password)
             box.select(s.imap_folder)
-            typ, data = box.search(None, "UNSEEN")
-            for num in (data[0].split() if typ == "OK" and data and data[0] else []):
-                typ, msgdata = box.fetch(num, "(BODY.PEEK[])")
-                if typ != "OK" or not msgdata or not msgdata[0]:
-                    continue
-                out.append(_to_inbound(email.message_from_bytes(msgdata[0][1])))
-                out[-1].headers["_imap_num"] = num.decode()
+            for code in codes[:20]:
+                typ, data = box.search(None, "UNSEEN", "SUBJECT", f'"[{code}]"')
+                for num in (data[0].split() if typ == "OK" and data and data[0] else [])[:10]:
+                    typ, msgdata = box.fetch(num, "(BODY.PEEK[])")
+                    if typ != "OK" or not msgdata or not msgdata[0]:
+                        continue
+                    inbound = _to_inbound(email.message_from_bytes(msgdata[0][1]))
+                    if f"[{code}]".lower() not in (inbound.subject or "").lower():
+                        continue
+                    inbound.headers["_imap_num"] = num.decode()
+                    out.append(inbound)
             self._box = box
         except (imaplib.IMAP4.error, OSError) as exc:
             raise TransientEmailError(f"IMAP error: {type(exc).__name__}") from exc

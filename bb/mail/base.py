@@ -48,5 +48,6 @@ class EmailAdapter:
     def send(self, msg: OutboundEmail) -> SendResult:  # pragma: no cover - interface
         raise NotImplementedError
 
-    def fetch_inbound(self) -> list[InboundEmail]:
+    def fetch_inbound(self, codes: list[str] | None = None) -> list[InboundEmail]:
+        """Fetch unread replies ONLY for mail whose subject contains one of the given [EVENT-ID] codes."""
         return []

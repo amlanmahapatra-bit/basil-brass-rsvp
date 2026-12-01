@@ -108,7 +108,7 @@ def process_inbound(core: Core, m: InboundEmail, real_now: datetime | None = Non
 def _store(core, m, mid, ev, g, status, method, note, real_now, ts=None) -> dict:
     s = core.session
     row = EmailMessage(event_id=ev.id if ev else None, guest_id=g.id if g else None, direction="IN", kind="REPLY",
-                       status=status, provider="inbound", subject=(m.subject or "")[:1000], body=(m.body or "")[:20000],
+                       status=status, provider="inbound", subject=(m.subject or "")[:300] if ev else "(unrelated)", body=(m.body or "")[:20000] if ev else "",
                        from_addr=(m.from_addr or "")[:320], to_addr=(m.to_addr or "")[:320], message_id=mid,
                        in_reply_to=(m.in_reply_to or "")[:400], references=(m.references or "")[:4000],
                        match_method=method, note=note, original_ts=ts, created_at=ts or (core.eff_now(ev, real_now) if ev else real_now))

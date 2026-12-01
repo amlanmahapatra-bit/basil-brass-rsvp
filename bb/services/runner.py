@@ -88,9 +88,17 @@ def poll_inbox(core: Core, force: bool = False) -> int:
     if not force and time.time() - _last_poll < 15:
         return 0
     _last_poll = time.time()
+    from datetime import timedelta
+    from ..clock import utcnow
+    evs = core.session.execute(select(Event).where(Event.email_mode == "live", (Event.status == "ACTIVE") | (
+        (Event.status == "COMPLETED") & (Event.finalized_at >= utcnow() - timedelta(days=1))))).scalars().all()
+    codes = [e.event_code for e in evs]
+    core.session.commit()
+    if not codes:
+        return 0                            # no live event => the mailbox is never read
     adapter = core.adapter_for(None, True)
     n = 0
-    for m in adapter.fetch_inbound():
+    for m in adapter.fetch_inbound(codes)[:10]:
         num = m.headers.pop("_imap_num", None)
         process_inbound(core, m)
         n += 1

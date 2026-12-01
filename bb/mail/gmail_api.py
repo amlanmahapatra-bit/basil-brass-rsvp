@@ -80,10 +80,14 @@ class GmailApiAdapter(EmailAdapter):
         raise PermanentEmailError(f"Gmail API {r.status_code}: {_reason(r)}")
 
     # ---- receive -----------------------------------------------------------
-    def fetch_inbound(self) -> list[InboundEmail]:
-        r = self._call("GET", "/messages", params={"q": "in:inbox is:unread", "maxResults": 25})
+    def fetch_inbound(self, codes: list[str] | None = None) -> list[InboundEmail]:
+        if not codes:
+            return []                       # nothing active => never touch the mailbox
+        terms = " OR ".join(f'subject:"{c}"' for c in codes[:20])
+        r = self._call("GET", "/messages", params={"q": f"in:inbox is:unread newer_than:14d ({terms})", "maxResults": 10})
         if r.status_code != 200:
             raise TransientEmailError(f"Gmail list {r.status_code}")
+        wanted = [f"[{c}]".lower() for c in codes]
         out: list[InboundEmail] = []
         for item in r.json().get("messages", []):
             g = self._call("GET", f"/messages/{item['id']}", params={"format": "raw"})
@@ -91,6 +95,8 @@ class GmailApiAdapter(EmailAdapter):
                 continue
             raw = base64.urlsafe_b64decode(g.json()["raw"] + "==")
             inbound = _to_inbound(email.message_from_bytes(raw))
+            if not any(w in (inbound.subject or "").lower() for w in wanted):
+                continue                    # Gmail tokenises loosely; keep only exact [EVENT-ID] subjects
             inbound.headers["_imap_num"] = item["id"]       # reuse the poller's 'mark seen' hook
             out.append(inbound)
         return out

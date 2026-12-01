@@ -486,6 +486,18 @@ def inbound_webhook(payload: InboundPayload, x_webhook_secret: str = Header(defa
     return process_inbound(core, m)
 
 
+@app.post("/api/admin/purge-unrelated-mail")
+def purge_unrelated_mail(authorization: str = Header(default=""), core: Core = Depends(get_core)):
+    """Deletes stored inbound messages that matched no event (e.g. from an over-broad earlier poll). CRON_SECRET only."""
+    secret = core.settings.cron_secret
+    if not secret or not hmac.compare_digest(authorization.encode(), f"Bearer {secret}".encode()):
+        raise HTTPException(401, "Invalid or missing secret")
+    from sqlalchemy import delete
+    res = core.session.execute(delete(EmailMessage).where(EmailMessage.direction == "IN", EmailMessage.event_id.is_(None)))
+    core.session.commit()
+    return {"deleted": res.rowcount}
+
+
 @app.api_route("/api/cron/tick", methods=["GET", "POST"])
 def cron_tick(authorization: str = Header(default=""), core: Core = Depends(get_core)):
     """Called by Vercel Cron (sends 'Authorization: Bearer $CRON_SECRET') or any external scheduler."""

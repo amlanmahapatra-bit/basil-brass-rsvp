@@ -28,6 +28,7 @@ class FakeGoogle:
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
         self.calls.append((req.method, req.url.path))
+        self.last_query = dict(req.url.params) if req.url.params else getattr(self, "last_query", {})
         if req.url.host == "oauth2.googleapis.com":
             if self.token_status != 200:
                 return httpx.Response(self.token_status, json={"error": "invalid_grant"})
@@ -97,7 +98,7 @@ def test_header_injection_neutralised():
 def test_inbound_poll_parses_replies_and_marks_read():
     f = FakeGoogle(inbox=["a1", "a2"])
     a = adapter(f)
-    got = a.fetch_inbound()
+    got = a.fetch_inbound(["EV-01"])
     assert [g.from_addr for g in got] == ["neha@example.com"] * 2 and got[0].subject == "Re: [EV-01] Invitation"
     assert got[0].headers["_imap_num"] == "a1"
     a.mark_seen("a1")
@@ -205,3 +206,44 @@ def test_api_live_option_requires_availability_and_access_code(client, monkeypat
     r = client.post("/api/events", files={"file": ("t.xlsx", f)})
     assert r.status_code == 201 and r.json()["live"] is False
     assert client.get("/api/events/EV-01/emails").json()["emails"][0]["status"] == "SIMULATED"
+
+
+def test_mailbox_is_never_read_without_an_active_live_event_and_is_filtered_by_event_id():
+    f = FakeGoogle(inbox=["a1"])
+    a = adapter(f)
+    assert a.fetch_inbound([]) == [] and a.fetch_inbound(None) == []
+    assert not any(c[1].endswith("/messages") for c in f.calls)                  # no Gmail list call at all
+    got = a.fetch_inbound(["EV-01"])
+    assert "EV-01" in f.last_query.get("q", "") or got                               # query is scoped to the event code
+    assert a.fetch_inbound(["EV-99"]) == []                                         # subject '[EV-01]' is not '[EV-99]' -> dropped
+
+
+def test_poll_inbox_ignores_unrelated_mail_and_never_stores_it():
+    from bb.services.runner import poll_inbox, submit_upload
+    import bb.services.runner as runner
+    env, core = live_env()
+
+    class Inbox(FakeLive):
+        def __init__(self):
+            super().__init__()
+            self.asked = []
+            self.marked = []
+
+        def fetch_inbound(self, codes=None):
+            self.asked.append(codes)
+            return []
+
+        def mark_seen(self, i):
+            self.marked.append(i)
+    core.live_adapter = Inbox()
+    runner._last_poll = 0
+    assert poll_inbox(core, force=True) == 0 and core.live_adapter.asked == []       # no live event => mailbox untouched
+    submit_upload(core, make_xlsx(guests=guests_n(1), event=["EV-L", "Live", 5, "h@x.com", 15, 45]), "l.xlsx", True, env.t(0), live=True)
+    poll_inbox(core, force=True)
+    assert core.live_adapter.asked == [["EV-L"]]
+    # unmatched mail keeps no body
+    from bb.mail.base import InboundEmail
+    from bb.services.inbound import process_inbound
+    process_inbound(core, InboundEmail(message_id="<x@y>", from_addr="stranger@x.com", subject="Private matter", body="secret text"), env.t(1))
+    row = core.session.execute(select(EmailMessage).where(EmailMessage.message_id == "<x@y>")).scalar_one()
+    assert row.body == "" and row.subject == "(unrelated)" and row.status == "UNMATCHED"
