@@ -1,0 +1,6 @@
+tests
+eval
+e2e-artifacts
+docs
+*.db
+.env

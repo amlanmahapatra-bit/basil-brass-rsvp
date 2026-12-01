@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Basil &amp; Brass · RSVP Desk</title>
+<meta name="description" content="Automated RSVP, headcount and dietary reporting for Basil &amp; Brass Events.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232b2926'/%3E%3Ctext x='16' y='22' font-family='Georgia' font-size='18' text-anchor='middle' fill='%23c4a265'%3EB%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="shell">
+  <aside class="side" aria-label="Primary">
+    <a class="brand" href="#/"><span class="mark">B</span><span><strong>Basil &amp; Brass</strong><small>RSVP Desk</small></span></a>
+    <nav>
+      <a href="#/" data-nav="dash">Dashboard</a>
+      <a href="#/create" data-nav="create">Create event</a>
+      <div class="navlabel">Events</div>
+      <div id="navEvents"></div>
+    </nav>
+    <div id="modeBadge" class="modebadge"></div>
+  </aside>
+  <main id="main" tabindex="-1"><div id="view" aria-live="polite"></div></main>
+</div>
+<div id="modal" class="modal" hidden><div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle"><button class="x" id="modalClose" aria-label="Close">×</button><div id="modalBody"></div></div></div>
+<div id="toast" class="toast" role="status" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

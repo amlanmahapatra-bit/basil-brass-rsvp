@@ -1,0 +1,59 @@
+from __future__ import annotations
+from datetime import datetime, timedelta
+from sqlalchemy import select, func
+from ..excel_validation import ValidationResult
+from ..models import Event, Guest, UploadAttempt
+from .core import Core, BusinessError
+from ..clock import utcnow
+
+
+def get_event_by_code(core: Core, code: str) -> Event | None:
+    return core.session.execute(select(Event).where(func.lower(Event.event_code) == code.lower())).scalar_one_or_none()
+
+
+def record_upload(core: Core, filename: str, res: ValidationResult) -> None:
+    core.session.add(UploadAttempt(filename=filename[:300], ok=res.ok, errors=[e.to_dict() for e in res.errors]))
+    core.audit(None, None, "HOST", "UPLOAD_VALIDATED" if res.ok else "UPLOAD_REJECTED",
+               filename=filename, errors=len(res.errors), warnings=len(res.warnings))
+
+
+def create_event(core: Core, res: ValidationResult, filename: str) -> Event:
+    if not res.ok or res.event is None:
+        raise BusinessError("Workbook failed validation", "VALIDATION_FAILED", 422)
+    pe = res.event
+    if get_event_by_code(core, pe.event_code):
+        raise BusinessError(f"An event with ID '{pe.event_code}' already exists. Event IDs must be unique.",
+                            "DUPLICATE_EVENT", 409)
+    ev = Event(event_code=pe.event_code, name=pe.name, venue_capacity=pe.venue_capacity, host_email=pe.host_email,
+               reminder_gap_minutes=pe.reminder_gap_minutes, rsvp_window_minutes=pe.rsvp_window_minutes,
+               status="DRAFT", source_filename=filename[:300], email_mode=core.settings.email_provider)
+    core.session.add(ev)
+    core.session.flush()
+    for i, g in enumerate(res.guests):
+        core.session.add(Guest(event_id=ev.id, guest_code=g.guest_code, row_order=i, name=g.name, email=g.email,
+                               is_vip=g.is_vip, status="INVITED"))
+    core.audit(ev.id, None, "HOST", "EVENT_CREATED", guests=len(res.guests), capacity=pe.venue_capacity,
+               filename=filename, mode=core.settings.email_provider)
+    core.session.flush()
+    return ev
+
+
+def launch_event(core: Core, event_id: int, real_now: datetime | None = None) -> Event:
+    """Start the RSVP process: queue exactly one invitation per guest and open the window."""
+    ev = core.lock_event(event_id)
+    if ev.status != "DRAFT":
+        raise BusinessError(f"Event {ev.event_code} is already {ev.status}; invitations are only queued once.",
+                            "ALREADY_LAUNCHED", 409)
+    if core.settings.email_provider == "smtp" and not core.settings.live_email_enabled:
+        raise BusinessError("Live email is not activated (LIVE_EMAIL_ENABLED).", "LIVE_EMAIL_DISABLED", 409)
+    now = core.eff_now(ev, real_now)
+    ev.status = "ACTIVE"
+    ev.launched_at = now
+    ev.closes_at = now + timedelta(minutes=ev.rsvp_window_minutes)
+    guests = core.session.execute(select(Guest).where(Guest.event_id == ev.id).order_by(Guest.row_order)).scalars().all()
+    for g in guests:
+        core.enqueue("INVITATION", ev.id, g.id, f"inv:{ev.id}:{g.id}", now)
+    core.audit(ev.id, None, "HOST", "EVENT_LAUNCHED", invitations_queued=len(guests),
+               closes_at=ev.closes_at.isoformat(), provider=core.settings.email_provider)
+    core.session.flush()
+    return ev

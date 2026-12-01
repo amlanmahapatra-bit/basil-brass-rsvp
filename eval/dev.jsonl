@@ -1,0 +1,71 @@
+{"text": "Yes, I'll be attending.", "action": "ATTEND", "plus_ones": 0, "dietary": [], "dnc": false}
+{"text": "Yes, I'll be there!", "action": "ATTEND", "plus_ones": 0, "dietary": [], "dnc": false}
+{"text": "Count me in.", "action": "ATTEND", "plus_ones": 0, "dietary": [], "dnc": false}
+{"text": "Absolutely, looking forward to it.", "action": "ATTEND", "plus_ones": 0, "dietary": [], "dnc": false}
+{"text": "Confirmed. See you there.", "action": "ATTEND", "plus_ones": 0, "dietary": [], "dnc": false}
+{"text": "Happy to attend. Thanks for the invite!", "action": "ATTEND", "plus_ones": 0, "dietary": [], "dnc": false}
+{"text": "Yes. Just me, no dietary requirements.", "action": "ATTEND", "plus_ones": 0, "dietary": [], "dnc": false}
+{"text": "Yes, I will attend alone.", "action": "ATTEND", "plus_ones": 0, "dietary": [], "dnc": false}
+{"text": "I'll bring my wife.", "action": "ATTEND", "plus_ones": 1, "dietary": [], "dnc": false}
+{"text": "Yes, coming with my husband.", "action": "ATTEND", "plus_ones": 1, "dietary": [], "dnc": false}
+{"text": "Yes, I'll be there with my partner.", "action": "ATTEND", "plus_ones": 1, "dietary": [], "dnc": false}
+{"text": "Yes, plus one please.", "action": "ATTEND", "plus_ones": 1, "dietary": [], "dnc": false}
+{"text": "Count me in, +1.", "action": "ATTEND", "plus_ones": 1, "dietary": [], "dnc": false}
+{"text": "We are three people.", "action": "ATTEND", "plus_ones": 2, "dietary": [], "dnc": false}
+{"text": "Yes, 3 of us will come.", "action": "ATTEND", "plus_ones": 2, "dietary": [], "dnc": false}
+{"text": "Yes! Party of four.", "action": "ATTEND", "plus_ones": 3, "dietary": [], "dnc": false}
+{"text": "Yes, bringing my wife and two kids.", "action": "ATTEND", "plus_ones": 3, "dietary": [], "dnc": false}
+{"text": "Attending with 2 colleagues.", "action": "ATTEND", "plus_ones": 2, "dietary": [], "dnc": false}
+{"text": "Yes, I'll bring a friend.", "action": "ATTEND", "plus_ones": 1, "dietary": [], "dnc": false}
+{"text": "Yes, bringing two guests.", "action": "ATTEND", "plus_ones": 2, "dietary": [], "dnc": false}
+{"text": "Yes I will come. My wife can't make it.", "action": "ATTEND", "plus_ones": 0, "dietary": [], "dnc": false}
+{"text": "I am vegetarian. Yes I'll be there.", "action": "ATTEND", "plus_ones": 0, "dietary": ["Vegetarian"], "dnc": false}
+{"text": "Yes, attending. I'm vegan.", "action": "ATTEND", "plus_ones": 0, "dietary": ["Vegan"], "dnc": false}
+{"text": "Yes, count me in. No dairy please.", "action": "ATTEND", "plus_ones": 0, "dietary": ["Dairy-free"], "dnc": false}
+{"text": "Yes, I'll come. I have a peanut allergy.", "action": "ATTEND", "plus_ones": 0, "dietary": ["Peanut allergy"], "dnc": false}
+{"text": "Yes. I'm gluten free.", "action": "ATTEND", "plus_ones": 0, "dietary": ["Gluten-free"], "dnc": false}
+{"text": "Attending, and I'm lactose intolerant.", "action": "ATTEND", "plus_ones": 0, "dietary": ["Lactose-intolerant"], "dnc": false}
+{"text": "Yes, I'll come. Halal food please.", "action": "ATTEND", "plus_ones": 0, "dietary": ["Halal"], "dnc": false}
+{"text": "Yes, Jain food for me please.", "action": "ATTEND", "plus_ones": 0, "dietary": ["Jain"], "dnc": false}
+{"text": "Yes attending. Allergic to shellfish.", "action": "ATTEND", "plus_ones": 0, "dietary": ["Shellfish allergy"], "dnc": false}
+{"text": "Yes, bringing my wife; she is vegetarian.", "action": "ATTEND", "plus_ones": 1, "dietary": ["Vegetarian"], "dnc": false}
+{"text": "Yes, we will both come. We are both vegetarian.", "action": "ATTEND", "plus_ones": 0, "dietary": ["Vegetarian"], "dnc": false}
+{"text": "Yes I'll attend with my wife. I'm vegetarian and she is vegan.", "action": "ATTEND", "plus_ones": 1, "dietary": ["Vegetarian", "Vegan"], "dnc": false}
+{"text": "Yes, no pork for me.", "action": "ATTEND", "plus_ones": 0, "dietary": ["No pork"], "dnc": false}
+{"text": "Sorry, I cannot attend.", "action": "DECLINE", "plus_ones": 0, "dietary": [], "dnc": false}
+{"text": "Unfortunately I can't make it.", "action": "DECLINE", "plus_ones": 0, "dietary": [], "dnc": false}
+{"text": "Regret I won't be able to join.", "action": "DECLINE", "plus_ones": 0, "dietary": [], "dnc": false}
+{"text": "No, I won't be attending. Thanks.", "action": "DECLINE", "plus_ones": 0, "dietary": [], "dnc": false}
+{"text": "Thanks for inviting me but I have to decline.", "action": "DECLINE", "plus_ones": 0, "dietary": [], "dnc": false}
+{"text": "I'm travelling that day so can't come. Sorry!", "action": "DECLINE", "plus_ones": 0, "dietary": [], "dnc": false}
+{"text": "Not possible for me, sorry.", "action": "DECLINE", "plus_ones": 0, "dietary": [], "dnc": false}
+{"text": "No thanks.", "action": "DECLINE", "plus_ones": 0, "dietary": [], "dnc": false}
+{"text": "I have a prior commitment, unable to attend.", "action": "DECLINE", "plus_ones": 0, "dietary": [], "dnc": false}
+{"text": "Will not be able to make it this time.", "action": "DECLINE", "plus_ones": 0, "dietary": [], "dnc": false}
+{"text": "Maybe, I'll confirm.", "action": "AMBIGUOUS", "plus_ones": null, "dietary": [], "dnc": false}
+{"text": "I am not sure yet.", "action": "AMBIGUOUS", "plus_ones": null, "dietary": [], "dnc": false}
+{"text": "Possibly, let me check my calendar.", "action": "AMBIGUOUS", "plus_ones": null, "dietary": [], "dnc": false}
+{"text": "I'll confirm later.", "action": "AMBIGUOUS", "plus_ones": null, "dietary": [], "dnc": false}
+{"text": "Not sure, will let you know.", "action": "AMBIGUOUS", "plus_ones": null, "dietary": [], "dnc": false}
+{"text": "Might be able to come, depends on work.", "action": "AMBIGUOUS", "plus_ones": null, "dietary": [], "dnc": false}
+{"text": "Perhaps. Will get back to you.", "action": "AMBIGUOUS", "plus_ones": null, "dietary": [], "dnc": false}
+{"text": "Tentatively yes but not confirmed.", "action": "AMBIGUOUS", "plus_ones": null, "dietary": [], "dnc": false}
+{"text": "Probably, but I can't promise.", "action": "AMBIGUOUS", "plus_ones": null, "dietary": [], "dnc": false}
+{"text": "I am vegetarian.", "action": "AMBIGUOUS", "plus_ones": null, "dietary": [], "dnc": false}
+{"text": "No dairy, please.", "action": "AMBIGUOUS", "plus_ones": null, "dietary": [], "dnc": false}
+{"text": "Thanks for the invite.", "action": "AMBIGUOUS", "plus_ones": null, "dietary": [], "dnc": false}
+{"text": "What time does it start?", "action": "AMBIGUOUS", "plus_ones": null, "dietary": [], "dnc": false}
+{"text": "Yes, I'll come. Actually no, I can't make it.", "action": "AMBIGUOUS", "plus_ones": null, "dietary": [], "dnc": false}
+{"text": "I will attend. Sorry, I won't be able to come.", "action": "AMBIGUOUS", "plus_ones": null, "dietary": [], "dnc": false}
+{"text": "Please don't email me again.", "action": "AMBIGUOUS", "plus_ones": null, "dietary": [], "dnc": true}
+{"text": "Please stop emailing me.", "action": "AMBIGUOUS", "plus_ones": null, "dietary": [], "dnc": true}
+{"text": "Unsubscribe me from these emails.", "action": "AMBIGUOUS", "plus_ones": null, "dietary": [], "dnc": true}
+{"text": "Do not contact me again.", "action": "AMBIGUOUS", "plus_ones": null, "dietary": [], "dnc": true}
+{"text": "Sorry, can't attend. Please don't email me again.", "action": "DECLINE", "plus_ones": 0, "dietary": [], "dnc": true}
+{"text": "Yes I'll attend. Please remove me from your mailing list after this.", "action": "ATTEND", "plus_ones": 0, "dietary": [], "dnc": true}
+{"text": "Yes, coming! Bringing my wife and 2 kids, all of us are vegetarian.", "action": "ATTEND", "plus_ones": 3, "dietary": ["Vegetarian"], "dnc": false}
+{"text": "Yes, I'll be there. No allergies.", "action": "ATTEND", "plus_ones": 0, "dietary": [], "dnc": false}
+{"text": "Yes. Bringing my colleague, who is allergic to nuts.", "action": "ATTEND", "plus_ones": 1, "dietary": ["Nut allergy"], "dnc": false}
+{"text": "I'd love to come with my husband. He doesn't eat pork.", "action": "ATTEND", "plus_ones": 1, "dietary": ["No pork"], "dnc": false}
+{"text": "Sure, count me and my wife in.", "action": "ATTEND", "plus_ones": 1, "dietary": [], "dnc": false}
+{"text": "Yes, I'm in. I'll come with my boss.", "action": "ATTEND", "plus_ones": 1, "dietary": [], "dnc": false}

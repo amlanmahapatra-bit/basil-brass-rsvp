@@ -1,0 +1,456 @@
+"""REST API (FastAPI). All routes live under /api. See docs/API_SPECIFICATION.md."""
+from __future__ import annotations
+import hmac
+import json
+import logging
+import os
+import threading
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+from .clock import utcnow, to_ist_str
+from .config import get_settings
+from .db import get_factory
+from .interpreter import build_interpreter
+from .mail import build_adapter
+from .mail.base import InboundEmail
+from .models import (AuditLog, EmailJob, EmailMessage, Event, EventReport, Guest, UploadAttempt, VipEscalation)
+from .services import runner
+from .services.core import BusinessError, Core
+from .services.events import get_event_by_code, launch_event
+from .services.inbound import process_inbound
+from .services.reports import build_report, render_csv, render_text
+from .services.simulate import run_simulation
+from .state_machine import InvalidTransition
+
+log = logging.getLogger("bb.api")
+app = FastAPI(title="Basil & Brass RSVP Automation", version="1.0.0", docs_url="/api/docs", openapi_url="/api/openapi.json")
+_interp = None
+_last_lazy = 0.0
+_lazy_lock = threading.Lock()
+
+
+def iso(dt: datetime | None) -> str | None:
+    return dt.isoformat() + "Z" if dt else None
+
+
+# ---------------------------------------------------------------- plumbing
+def get_core():
+    global _interp
+    s = get_settings()
+    if _interp is None:
+        _interp = build_interpreter(s)
+    sess = get_factory()()
+    try:
+        yield Core(sess, build_adapter(s), _interp, s)
+    finally:
+        sess.close()
+
+
+def require_auth(authorization: str = Header(default=""), x_api_key: str = Header(default="")):
+    s = get_settings()
+    if s.auth_mode != "token":
+        return
+    if not s.app_access_token:
+        raise HTTPException(503, "AUTH_MODE=token but APP_ACCESS_TOKEN is not configured")
+    supplied = x_api_key or (authorization[7:] if authorization.lower().startswith("bearer ") else "")
+    if not hmac.compare_digest(supplied.encode(), s.app_access_token.encode()):
+        raise HTTPException(401, "Missing or invalid access token")
+
+
+def lazy_tick(core: Core) -> None:
+    """Serverless-friendly: due work (reminders, window close, sends) also advances when someone looks."""
+    global _last_lazy
+    if not core.settings.lazy_tick:
+        return
+    with _lazy_lock:
+        if time.time() - _last_lazy < 3:
+            return
+        _last_lazy = time.time()
+    try:
+        runner.run_cycle(core)
+    except Exception:       # noqa: BLE001
+        core.session.rollback()
+        log.exception("lazy tick failed")
+
+
+@app.exception_handler(BusinessError)
+async def _biz(_: Request, exc: BusinessError):
+    return JSONResponse({"error": {"code": exc.code, "message": exc.message}}, status_code=exc.status)
+
+
+@app.exception_handler(InvalidTransition)
+async def _inv(_: Request, exc: InvalidTransition):
+    return JSONResponse({"error": {"code": "INVALID_TRANSITION", "message": str(exc)}}, status_code=409)
+
+
+@app.exception_handler(RequestValidationError)
+async def _val(_: Request, exc: RequestValidationError):
+    return JSONResponse({"error": {"code": "BAD_REQUEST", "message": "Invalid request",
+                                   "details": [{"loc": list(e["loc"]), "msg": e["msg"]} for e in exc.errors()]}}, status_code=422)
+
+
+@app.exception_handler(Exception)
+async def _any(_: Request, exc: Exception):
+    log.exception("unhandled error")
+    return JSONResponse({"error": {"code": "INTERNAL", "message": "Unexpected server error. The app is still running."}}, status_code=500)
+
+
+def _event_or_404(core: Core, code: str) -> Event:
+    ev = get_event_by_code(core, code)
+    if ev is None:
+        raise BusinessError(f"Event '{code}' not found", "NOT_FOUND", 404)
+    return ev
+
+
+async def _read_upload(file: UploadFile | None, max_bytes: int) -> tuple[bytes, str]:
+    if file is None:
+        raise BusinessError("No file was uploaded. Send the Excel workbook as multipart field 'file'.", "NO_FILE", 400)
+    data = await file.read(max_bytes + 1)
+    return data, file.filename or ""
+
+
+# ---------------------------------------------------------------- summaries
+def event_summary(core: Core, ev: Event) -> dict:
+    s = core.session
+    gs = s.execute(select(Guest).where(Guest.event_id == ev.id)).scalars().all()
+    seat_states = ("ATTENDING", "CONFIRMED")
+    seated = [g for g in gs if g.status in seat_states]
+    pending_states = ("INVITED", "MAYBE", "CLARIFICATION_PENDING")
+    c = {
+        "invited": len(gs),
+        "attending_guests": len(seated),
+        "plus_ones": sum(g.plus_ones for g in seated),
+        "headcount": sum(g.party_size for g in seated),
+        "pending": sum(1 for g in gs if g.status in pending_states),
+        "declined": sum(1 for g in gs if g.status == "DECLINED"),
+        "waitlisted": sum(1 for g in gs if g.status == "WAITLISTED"),
+        "waitlisted_seats": sum(g.party_size for g in gs if g.status == "WAITLISTED"),
+        "no_reply": sum(1 for g in gs if g.status == "NO_REPLY"),
+        "vip_total": sum(1 for g in gs if g.is_vip),
+        "vip_attending": sum(1 for g in gs if g.is_vip and g.status in seat_states),
+        "vip_pending": sum(1 for g in gs if g.is_vip and g.status in pending_states),
+        "vip_declined": sum(1 for g in gs if g.is_vip and g.status == "DECLINED"),
+        "vip_waitlisted": sum(1 for g in gs if g.is_vip and g.status == "WAITLISTED"),
+        "do_not_contact": sum(1 for g in gs if g.do_not_contact),
+    }
+    c["seats_left"] = ev.venue_capacity - c["headcount"]
+    attention = []
+    dead = s.execute(select(func.count()).select_from(EmailJob).where(EmailJob.event_id == ev.id, EmailJob.status == "DEAD")).scalar()
+    if dead:
+        attention.append(f"{dead} email(s) failed to send")
+    unmatched = s.execute(select(func.count()).select_from(EmailMessage).where(
+        EmailMessage.event_id == ev.id, EmailMessage.status == "UNMATCHED")).scalar()
+    if unmatched:
+        attention.append(f"{unmatched} unmatched reply(ies) quarantined")
+    esc = s.execute(select(func.count()).select_from(VipEscalation).where(VipEscalation.event_id == ev.id)).scalar()
+    if esc:
+        attention.append(f"{esc} VIP escalation(s) need a host decision")
+    if c["vip_waitlisted"]:
+        attention.append(f"{c['vip_waitlisted']} VIP(s) waitlisted")
+    now = core.eff_now(ev)
+    remaining = max(0, int((ev.closes_at - now).total_seconds())) if ev.status == "ACTIVE" and ev.closes_at else None
+    if ev.status == "ACTIVE" and c["vip_pending"] and remaining is not None and remaining < 15 * 60:
+        attention.append(f"{c['vip_pending']} VIP(s) have not replied and the window closes soon")
+    return {
+        "id": ev.id, "event_code": ev.event_code, "name": ev.name, "venue_capacity": ev.venue_capacity,
+        "host_email": ev.host_email, "status": ev.status, "reminder_gap_minutes": ev.reminder_gap_minutes,
+        "rsvp_window_minutes": ev.rsvp_window_minutes, "launched_at": iso(ev.launched_at), "closes_at": iso(ev.closes_at),
+        "closes_at_ist": to_ist_str(ev.closes_at), "finalized_at": iso(ev.finalized_at), "seconds_remaining": remaining,
+        "email_mode": ev.email_mode, "simulated_clock_offset_seconds": ev.sim_offset_seconds, "counts": c,
+        "attention": attention, "source_filename": ev.source_filename, "created_at": iso(ev.created_at),
+    }
+
+
+def guest_row(g: Guest) -> dict:
+    return {"id": g.id, "guest_code": g.guest_code, "name": g.name, "email": g.email, "vip": g.is_vip, "status": g.status,
+            "status_reason": g.status_reason, "plus_ones": g.plus_ones, "party_size": g.party_size,
+            "dietary": [{"label": d.label, "persons": d.persons, "raw": d.raw_text} for d in g.dietary],
+            "last_reply": g.last_reply_excerpt, "last_reply_at": iso(g.last_reply_at), "last_email_at": iso(g.last_email_at),
+            "last_email_kind": g.last_email_kind, "reminders_sent": g.reminders_sent,
+            "clarification_sent": g.clarification_sent_at is not None, "do_not_contact": g.do_not_contact,
+            "waitlist_reason": g.waitlist_reason}
+
+
+# ---------------------------------------------------------------- public
+@app.get("/api/health")
+def health():
+    s = get_settings()
+    try:
+        with get_factory()() as sess:
+            sess.execute(select(1))
+        db = "ok"
+    except Exception as exc:    # noqa: BLE001
+        db = f"error: {type(exc).__name__}"
+    return {"status": "ok" if db == "ok" else "degraded", "database": db, "time": iso(utcnow()),
+            "email_provider": s.email_provider, "live_email": s.live_sending}
+
+
+@app.get("/api/config")
+def config():
+    s = get_settings()
+    ephemeral = s.database_url.startswith("sqlite") and bool(os.environ.get("VERCEL"))
+    return {"email_provider": s.email_provider, "live_email_enabled": s.live_sending, "simulation_mode": s.is_mock,
+            "interpreter": "anthropic" if s.llm_provider == "anthropic" else "rules", "auth_mode": s.auth_mode,
+            "max_upload_bytes": s.max_upload_bytes, "ephemeral_storage": ephemeral,
+            "notice": ("Mock email mode: no real email is sent; messages are recorded as SIMULATED." if s.is_mock else
+                       "LIVE email mode is active." if s.live_sending else "SMTP configured but not activated.")}
+
+
+@app.post("/api/simulate", dependencies=[Depends(require_auth)])
+async def simulate(file: UploadFile | None = File(default=None), replies: str = Form(default="[]")):
+    """One call, whole workflow, zero side effects. See docs/API_SPECIFICATION.md."""
+    s = get_settings()
+    if not s.allow_simulation:
+        raise BusinessError("Simulation is disabled on this deployment.", "DISABLED", 403)
+    data, name = await _read_upload(file, s.max_upload_bytes)
+    try:
+        rep = json.loads(replies or "[]")
+        if not isinstance(rep, list) or not all(isinstance(x, dict) for x in rep):
+            raise ValueError
+    except ValueError:
+        raise BusinessError("'replies' must be a JSON array of objects: [{\"guest_id\":\"G001\",\"body\":\"...\",\"at_minute\":3}]", "BAD_REPLIES", 400)
+    global _interp
+    if _interp is None:
+        _interp = build_interpreter(s)
+    return run_simulation(data, name, rep, s, _interp)
+
+
+@app.post("/api/uploads/validate", dependencies=[Depends(require_auth)])
+async def validate_only(file: UploadFile | None = File(default=None), core: Core = Depends(get_core)):
+    data, name = await _read_upload(file, core.settings.max_upload_bytes)
+    res = runner.validate_upload(core, data, name)
+    out = res.to_dict()
+    if res.ok and res.event and get_event_by_code(core, res.event.event_code):
+        out["ok"] = False
+        out["errors"].append({"code": "DUPLICATE_EVENT", "sheet": "Event", "row": 2, "column": "event_id",
+                              "message": f"An event with ID '{res.event.event_code}' already exists. Event IDs must be unique."})
+    out["host_email_hint"] = res.host_email_hint
+    return out
+
+
+@app.post("/api/events", dependencies=[Depends(require_auth)])
+async def create_event(file: UploadFile | None = File(default=None), launch: str = Form(default=""),
+                       core: Core = Depends(get_core)):
+    """Upload -> validate -> create. `launch` defaults to true in mock mode; live mode requires launch=true explicitly."""
+    data, name = await _read_upload(file, core.settings.max_upload_bytes)
+    do_launch = (launch.strip().lower() in ("1", "true", "yes", "on")) if launch.strip() else core.settings.is_mock
+    out = runner.submit_upload(core, data, name, do_launch)
+    if not out["created"]:
+        return JSONResponse({"created": False, "validation": out["validation"], "host_notified": out["host_notified"],
+                             "message": "File rejected. No invitations were sent.",
+                             "error": {"code": "VALIDATION_FAILED", "message": "The workbook has errors; nothing was sent to anyone."}},
+                            status_code=422)
+    return JSONResponse(out, status_code=201)
+
+
+@app.get("/api/dashboard", dependencies=[Depends(require_auth)])
+def dashboard(core: Core = Depends(get_core)):
+    lazy_tick(core)
+    evs = core.session.execute(select(Event).order_by(Event.id.desc())).scalars().all()
+    sums = [event_summary(core, e) for e in evs]
+    return {
+        "total_events": len(evs), "active_events": sum(1 for e in evs if e.status == "ACTIVE"),
+        "completed_events": sum(1 for e in evs if e.status == "COMPLETED"),
+        "draft_events": sum(1 for e in evs if e.status == "DRAFT"),
+        "total_guests": sum(x["counts"]["invited"] for x in sums),
+        "confirmed_attendance": sum(x["counts"]["headcount"] for x in sums),
+        "pending_responses": sum(x["counts"]["pending"] for x in sums if x["status"] == "ACTIVE"),
+        "waitlisted_guests": sum(x["counts"]["waitlisted"] for x in sums),
+        "attention": [{"event_code": x["event_code"], "name": x["name"], "reasons": x["attention"]} for x in sums if x["attention"]],
+        "events": sums,
+    }
+
+
+@app.get("/api/events", dependencies=[Depends(require_auth)])
+def list_events(core: Core = Depends(get_core)):
+    lazy_tick(core)
+    return [event_summary(core, e) for e in core.session.execute(select(Event).order_by(Event.id.desc())).scalars()]
+
+
+@app.get("/api/events/{code}", dependencies=[Depends(require_auth)])
+def get_event(code: str, core: Core = Depends(get_core)):
+    lazy_tick(core)
+    return event_summary(core, _event_or_404(core, code))
+
+
+@app.post("/api/events/{code}/launch", dependencies=[Depends(require_auth)])
+def launch(code: str, core: Core = Depends(get_core)):
+    ev = _event_or_404(core, code)
+    launch_event(core, ev.id)
+    core.session.commit()
+    from .services.scheduler import tick
+    tick(core)
+    return event_summary(core, _event_or_404(core, code))
+
+
+@app.get("/api/events/{code}/guests", dependencies=[Depends(require_auth)])
+def guests(code: str, q: str = Query(default="", max_length=100), status: str = Query(default="", max_length=30),
+           core: Core = Depends(get_core)):
+    lazy_tick(core)
+    ev = _event_or_404(core, code)
+    rows = core.session.execute(select(Guest).where(Guest.event_id == ev.id).order_by(Guest.row_order)).scalars().all()
+    ql = q.strip().lower()
+    out = [guest_row(g) for g in rows if (not ql or ql in g.name.lower() or ql in g.email or ql in g.guest_code.lower())
+           and (not status or g.status == status.upper())]
+    return {"event_code": ev.event_code, "total": len(rows), "guests": out}
+
+
+@app.get("/api/events/{code}/guests/{guest_code}", dependencies=[Depends(require_auth)])
+def guest_detail(code: str, guest_code: str, core: Core = Depends(get_core)):
+    ev = _event_or_404(core, code)
+    g = core.session.execute(select(Guest).where(Guest.event_id == ev.id, func.lower(Guest.guest_code) == guest_code.lower())).scalar_one_or_none()
+    if g is None:
+        raise BusinessError("Guest not found", "NOT_FOUND", 404)
+    msgs = core.session.execute(select(EmailMessage).where(EmailMessage.guest_id == g.id).order_by(EmailMessage.id)).scalars().all()
+    from .models import RsvpResponse
+    resp = core.session.execute(select(RsvpResponse).where(RsvpResponse.guest_id == g.id).order_by(RsvpResponse.id)).scalars().all()
+    audit = core.session.execute(select(AuditLog).where(AuditLog.event_id == ev.id, AuditLog.guest_id == g.id).order_by(AuditLog.id)).scalars().all()
+    return {"guest": guest_row(g),
+            "emails": [email_row(m, g.guest_code) for m in msgs],
+            "responses": [{"id": r.id, "received_at": iso(r.received_at), "interpreter": r.interpreter, "confidence": r.confidence,
+                           "decision": r.decision, "extraction": r.extraction, "outcome": r.outcome} for r in resp],
+            "audit": [audit_row(a) for a in audit]}
+
+
+def email_row(m: EmailMessage, guest_code: str | None = None) -> dict:
+    return {"id": m.id, "direction": m.direction, "kind": m.kind, "status": m.status, "provider": m.provider,
+            "subject": m.subject, "body": m.body, "to": m.to_addr, "from": m.from_addr, "at": iso(m.created_at),
+            "guest_code": guest_code, "note": m.note, "error": m.error, "match_method": m.match_method,
+            "simulated": m.status == "SIMULATED"}
+
+
+def audit_row(a: AuditLog) -> dict:
+    return {"id": a.id, "at": iso(a.created_at), "actor": a.actor, "action": a.action, "guest_id": a.guest_id, "detail": a.detail}
+
+
+@app.get("/api/events/{code}/emails", dependencies=[Depends(require_auth)])
+def emails(code: str, kind: str = Query(default="", max_length=30), core: Core = Depends(get_core)):
+    lazy_tick(core)
+    ev = _event_or_404(core, code)
+    q = select(EmailMessage, Guest.guest_code).join(Guest, Guest.id == EmailMessage.guest_id, isouter=True).where(EmailMessage.event_id == ev.id)
+    if kind:
+        q = q.where(EmailMessage.kind == kind.upper())
+    rows = core.session.execute(q.order_by(EmailMessage.id.desc()).limit(1000)).all()
+    jobs = core.session.execute(select(EmailJob.status, func.count()).where(EmailJob.event_id == ev.id).group_by(EmailJob.status)).all()
+    return {"event_code": ev.event_code, "queue": {s: n for s, n in jobs},
+            "emails": [email_row(m, gc) for m, gc in rows]}
+
+
+@app.get("/api/events/{code}/audit", dependencies=[Depends(require_auth)])
+def audit(code: str, limit: int = Query(default=300, ge=1, le=2000), core: Core = Depends(get_core)):
+    ev = _event_or_404(core, code)
+    rows = core.session.execute(select(AuditLog).where(AuditLog.event_id == ev.id).order_by(AuditLog.id.desc()).limit(limit)).scalars().all()
+    return {"entries": [audit_row(a) for a in rows]}
+
+
+@app.get("/api/events/{code}/report", dependencies=[Depends(require_auth)])
+def report(code: str, core: Core = Depends(get_core)):
+    lazy_tick(core)
+    ev = _event_or_404(core, code)
+    if ev.status == "COMPLETED":
+        stored = core.session.execute(select(EventReport).where(EventReport.event_id == ev.id)).scalar_one_or_none()
+        # Always rebuilt from persisted rows; the stored copy is exactly what was emailed to the host.
+        rep = build_report(core, ev)
+        return {"final": True, "report": rep, "emailed_text": stored.text if stored else render_text(rep)}
+    rep = build_report(core, ev)
+    return {"final": False, "report": rep, "emailed_text": None,
+            "note": "Provisional preview: the RSVP window is still open, so this is not the final headcount."}
+
+
+@app.get("/api/events/{code}/report.csv", dependencies=[Depends(require_auth)])
+def report_csv(code: str, core: Core = Depends(get_core)):
+    ev = _event_or_404(core, code)
+    return Response(render_csv(build_report(core, ev)), media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{ev.event_code}-final-report.csv"'})
+
+
+@app.get("/api/events/{code}/report.txt", dependencies=[Depends(require_auth)])
+def report_txt(code: str, core: Core = Depends(get_core)):
+    ev = _event_or_404(core, code)
+    return PlainTextResponse(render_text(build_report(core, ev)),
+                             headers={"Content-Disposition": f'attachment; filename="{ev.event_code}-final-headcount.txt"'})
+
+
+class SimReply(BaseModel):
+    guest_code: str = Field(min_length=1, max_length=40)
+    body: str = Field(min_length=1, max_length=5000)
+
+
+@app.post("/api/events/{code}/simulate-reply", dependencies=[Depends(require_auth)])
+def simulate_reply(code: str, payload: SimReply, core: Core = Depends(get_core)):
+    """Mock mode only: injects a guest reply through the exact same pipeline as a real inbound email."""
+    if not core.settings.is_mock:
+        raise BusinessError("Simulated replies are only available in mock email mode.", "NOT_SIMULATION", 403)
+    ev = _event_or_404(core, code)
+    g = core.session.execute(select(Guest).where(Guest.event_id == ev.id, func.lower(Guest.guest_code) == payload.guest_code.lower())).scalar_one_or_none()
+    if g is None:
+        raise BusinessError("Guest not found", "NOT_FOUND", 404)
+    m = runner.inbound_from_guest(core, ev.id, g.id, payload.body)
+    return process_inbound(core, m)
+
+
+class Advance(BaseModel):
+    minutes: int = Field(ge=1, le=240)
+
+
+@app.post("/api/events/{code}/advance-clock", dependencies=[Depends(require_auth)])
+def advance(code: str, payload: Advance, core: Core = Depends(get_core)):
+    ev = _event_or_404(core, code)
+    res = runner.advance_clock(core, ev.id, payload.minutes)
+    return {"tick": res, "event": event_summary(core, _event_or_404(core, code))}
+
+
+# ---------------------------------------------------------------- integrations
+class InboundPayload(BaseModel):
+    message_id: str = Field(default="", max_length=400)
+    from_addr: str = Field(alias="from", max_length=320)
+    to: str = Field(default="", max_length=320)
+    subject: str = Field(default="", max_length=1000)
+    body: str = Field(default="", max_length=50000)
+    in_reply_to: str = Field(default="", max_length=400)
+    references: str = Field(default="", max_length=4000)
+    date: datetime | None = None
+    headers: dict = Field(default_factory=dict)
+
+
+@app.post("/api/webhooks/inbound-email")
+def inbound_webhook(payload: InboundPayload, x_webhook_secret: str = Header(default=""), core: Core = Depends(get_core)):
+    """Provider webhook (SendGrid/Mailgun/Postmark/Graph relay ...). Requires INBOUND_WEBHOOK_SECRET."""
+    secret = core.settings.inbound_webhook_secret
+    if not secret:
+        raise HTTPException(503, "Inbound webhook is disabled: INBOUND_WEBHOOK_SECRET is not configured")
+    if not hmac.compare_digest(x_webhook_secret.encode(), secret.encode()):
+        raise HTTPException(401, "Invalid webhook secret")
+    d = payload.date
+    if d is not None and d.tzinfo is not None:
+        from datetime import timezone
+        d = d.astimezone(timezone.utc).replace(tzinfo=None)
+    m = InboundEmail(message_id=payload.message_id, from_addr=payload.from_addr.strip().lower(), to_addr=payload.to,
+                     subject=payload.subject, body=payload.body, in_reply_to=payload.in_reply_to,
+                     references=payload.references, date=d, headers=payload.headers)
+    return process_inbound(core, m)
+
+
+@app.api_route("/api/cron/tick", methods=["GET", "POST"])
+def cron_tick(authorization: str = Header(default=""), core: Core = Depends(get_core)):
+    """Called by Vercel Cron (sends 'Authorization: Bearer $CRON_SECRET') or any external scheduler."""
+    secret = core.settings.cron_secret
+    if secret:
+        if not hmac.compare_digest(authorization.encode(), f"Bearer {secret}".encode()):
+            raise HTTPException(401, "Invalid cron secret")
+    elif not core.settings.is_mock:
+        raise HTTPException(503, "CRON_SECRET must be configured when live email is enabled")
+    return runner.run_cycle(core)
+
+
+# ---------------------------------------------------------------- static UI (local / docker)
+_public = Path(__file__).resolve().parent.parent / "public"
+if _public.is_dir():
+    app.mount("/", StaticFiles(directory=str(_public), html=True), name="ui")
