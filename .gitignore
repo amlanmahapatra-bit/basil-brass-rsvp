@@ -10,3 +10,4 @@ htmlcov/
 node_modules/
 .vercel
 e2e-artifacts/
+walkthrough/
