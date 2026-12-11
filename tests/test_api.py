@@ -239,3 +239,46 @@ def test_summaries_use_a_fixed_number_of_queries(client):
     r = client.get("/api/dashboard")
     assert r.status_code == 200 and r.json()["total_events"] == 6 and r.json()["confirmed_attendance"] == 12
     assert n["q"] <= 12, n["q"]                               # 6 events used to need ~90 queries
+
+
+# ---- the upload must be accepted however an automated client sends it -------------------------------------------
+import base64 as _b64
+
+
+@pytest.mark.parametrize("field", ["file", "upload", "workbook", "excel", "xlsx", "template", "guest_list", "anything"])
+def test_multipart_under_any_field_name(client, field):
+    data = open(SAMPLE, "rb").read()
+    r = client.post("/api/simulate", files={field: ("whatever.xlsx", data)})
+    assert r.status_code == 200 and r.json()["ok"] is True
+    r = client.post("/api/events", files={field: ("t.xlsx", data)})
+    assert r.status_code == 201 and r.json()["event_code"] == "EV-01"
+
+
+@pytest.mark.parametrize("ctype", ["application/octet-stream", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                   "application/zip", "application/x-www-form-urlencoded", "text/plain"])
+def test_raw_xlsx_body_with_any_content_type(client, ctype):
+    data = open(SAMPLE, "rb").read()
+    r = client.post("/api/events", content=data, headers={"Content-Type": ctype})
+    assert r.status_code == 201, (ctype, r.text[:200])
+    r = client.post("/api/uploads/validate", content=data, headers={"Content-Type": ctype})
+    assert r.status_code == 200 and r.json()["ok"] is True
+
+
+def test_json_base64_body_and_query_options(client):
+    data = open(SAMPLE, "rb").read()
+    b64 = _b64.b64encode(data).decode()
+    r = client.post("/api/simulate", json={"file": b64, "filename": "t.xlsx", "replies": [{"guest_id": "G001", "body": "Sorry, can't attend", "at_minute": 2}]})
+    assert r.status_code == 200 and "G001 | DECLINED | 0" in r.json()["final_email"]
+    r = client.post("/api/events", json={"workbook": "data:application/octet-stream;base64," + b64, "launch": "false"})
+    assert r.status_code == 201 and r.json()["launched"] is False
+    r = client.post("/api/events?launch=true", json={"file_base64": b64})
+    assert r.status_code == 201 and r.json()["replaced_existing"] is True
+
+
+def test_missing_or_garbage_upload_is_a_clean_error_not_a_crash(client):
+    for kw in ({}, {"content": b""}, {"json": {"nothing": 1}}, {"data": {"launch": "true"}}, {"content": b"not an excel file"},
+               {"files": {"f": ("x.xlsx", b"PK\x03\x04garbage")}}, {"content": b"{broken", "headers": {"Content-Type": "application/json"}}):
+        r = client.post("/api/events", **kw)
+        assert r.status_code in (400, 422), (kw, r.status_code)
+        assert "error" in r.json() or "validation" in r.json()
+        assert client.get("/api/health").status_code == 200

@@ -128,6 +128,76 @@ def _event_or_404(core: Core, code: str) -> Event:
     return ev
 
 
+
+class Input:
+    """What a client sent: the workbook bytes, a filename and any extra fields (launch, live, replies ...)."""
+    def __init__(self, data: bytes | None, filename: str, fields: dict):
+        self.data, self.filename, self.fields = data, filename, fields
+
+    def field(self, name: str, default: str = "") -> str:
+        v = self.fields.get(name, default)
+        return v if isinstance(v, str) else (json.dumps(v) if name == "replies" else str(v))
+
+
+async def read_input(request: Request) -> Input:
+    """Accept the workbook however a client might send it, so an automated script cannot fail on format alone:
+    multipart under ANY field name, a raw .xlsx body (any content type), or JSON with a base64 string."""
+    import base64
+    ctype = (request.headers.get("content-type") or "").lower()
+    q = dict(request.query_params)
+    raw_first = None
+    if "application/x-www-form-urlencoded" in ctype:
+        raw_first = await request.body()
+        if raw_first[:4] == b"PK\x03\x04":               # an .xlsx posted with a form content-type: treat it as raw bytes
+            return Input(raw_first, request.headers.get("x-filename") or q.get("filename") or "", q)
+    if "multipart/form-data" in ctype or "application/x-www-form-urlencoded" in ctype:
+        form = await request.form()
+        fields, upload = dict(q), None
+        for key, val in form.multi_items():
+            if hasattr(val, "read") and hasattr(val, "filename"):
+                if upload is None or key.lower() == "file":
+                    upload = val
+            else:
+                fields[key] = val
+        if upload is not None:
+            return Input(await upload.read(), upload.filename or "", fields)
+        for key in ("file", "upload", "workbook", "excel", "xlsx", "content", "data", "file_base64"):   # base64 text in a form field
+            if isinstance(fields.get(key), str) and len(fields[key]) > 100:
+                try:
+                    return Input(base64.b64decode(fields[key].split(",")[-1], validate=False), fields.get("filename", ""), fields)
+                except Exception:       # noqa: BLE001
+                    pass
+        return Input(None, "", fields)
+    body = await request.body()
+    if "json" in ctype:
+        try:
+            j = json.loads(body or b"{}")
+        except ValueError:
+            return Input(None, "", q)
+        if isinstance(j, dict):
+            fields = {**q, **{k: v for k, v in j.items() if not isinstance(v, (bytes,))}}
+            for key in ("file", "file_base64", "workbook", "upload", "excel", "xlsx", "content", "data", "base64"):
+                v = j.get(key)
+                if isinstance(v, str) and v:
+                    try:
+                        return Input(base64.b64decode(v.split(",")[-1]), str(j.get("filename") or j.get("file_name") or ""), fields)
+                    except Exception:       # noqa: BLE001
+                        pass
+            return Input(None, "", fields)
+        return Input(None, "", q)
+    if body:                                              # raw bytes: .xlsx sent as the request body
+        name = request.headers.get("x-filename") or q.get("filename") or ""
+        return Input(body, name, q)
+    return Input(None, "", q)
+
+
+def need_upload(inp: Input, max_bytes: int) -> tuple[bytes, str]:
+    if inp.data is None:
+        raise BusinessError("No workbook was received. Send the .xlsx as a multipart file (any field name), as the raw request body, "
+                            "or as JSON {\"file\": \"<base64>\"}.", "NO_FILE", 400)
+    return inp.data[:max_bytes + 1], inp.filename or ""
+
+
 async def _read_upload(file: UploadFile | None, max_bytes: int) -> tuple[bytes, str]:
     if file is None:
         raise BusinessError("No file was uploaded. Send the Excel workbook as multipart field 'file'.", "NO_FILE", 400)
@@ -279,14 +349,15 @@ def email_test(core: Core = Depends(get_core)):
 
 
 @app.post("/api/simulate", dependencies=[Depends(require_auth)])
-async def simulate(file: UploadFile | None = File(default=None), replies: str = Form(default="[]")):
+async def simulate(request: Request):
     """One call, whole workflow, zero side effects. See docs/API_SPECIFICATION.md."""
     s = get_settings()
     if not s.allow_simulation:
         raise BusinessError("Simulation is disabled on this deployment.", "DISABLED", 403)
-    data, name = await _read_upload(file, s.max_upload_bytes)
+    inp = await read_input(request)
+    data, name = need_upload(inp, s.max_upload_bytes)
     try:
-        rep = json.loads(replies or "[]")
+        rep = json.loads(inp.field("replies", "[]") or "[]")
         if not isinstance(rep, list) or not all(isinstance(x, dict) for x in rep):
             raise ValueError
     except ValueError:
@@ -298,8 +369,8 @@ async def simulate(file: UploadFile | None = File(default=None), replies: str = 
 
 
 @app.post("/api/uploads/validate", dependencies=[Depends(require_auth)])
-async def validate_only(file: UploadFile | None = File(default=None), core: Core = Depends(get_core)):
-    data, name = await _read_upload(file, core.settings.max_upload_bytes)
+async def validate_only(request: Request, core: Core = Depends(get_core)):
+    data, name = need_upload(await read_input(request), core.settings.max_upload_bytes)
     res = runner.validate_upload(core, data, name)
     out = res.to_dict()
     if res.ok and res.event:
@@ -317,12 +388,13 @@ def _flag(v: str) -> bool:
 
 
 @app.post("/api/events", dependencies=[Depends(require_auth)])
-async def create_event(file: UploadFile | None = File(default=None), launch: str = Form(default=""),
-                       live: str = Form(default=""), live_code: str = Form(default=""), core: Core = Depends(get_core)):
+async def create_event(request: Request, core: Core = Depends(get_core)):
     """Upload -> validate -> create. Events are SIMULATED unless `live=true` (real email via the configured provider).
     `launch` defaults to true for simulated events; live events must be launched explicitly (`launch=true`)."""
     s = core.settings
-    data, name = await _read_upload(file, s.max_upload_bytes)
+    inp = await read_input(request)
+    data, name = need_upload(inp, s.max_upload_bytes)
+    launch, live, live_code = inp.field("launch"), inp.field("live"), inp.field("live_code")
     want_live = _flag(live) or s.default_live
     if want_live:
         if not s.live_available:
