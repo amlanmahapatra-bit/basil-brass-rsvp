@@ -88,7 +88,12 @@ def lazy_tick(core: Core) -> None:
         else:
             row.updated_at = now
         core.session.commit()                      # claim the slot first so concurrent requests skip
-        runner.run_cycle(core)
+        from datetime import timedelta
+        busy = (core.session.execute(select(Event.id).where(Event.status == "ACTIVE").limit(1)).first()
+                or core.session.execute(select(EmailJob.id).where(EmailJob.status.in_(("PENDING", "IN_PROGRESS"))).limit(1)).first()
+                or core.session.execute(select(Event.id).where(Event.email_mode == "live", Event.finalized_at >= now - timedelta(days=1)).limit(1)).first())
+        if busy:
+            runner.run_cycle(core)
     except Exception:       # noqa: BLE001
         core.session.rollback()
         log.exception("lazy tick failed")
@@ -131,59 +136,79 @@ async def _read_upload(file: UploadFile | None, max_bytes: int) -> tuple[bytes, 
 
 
 # ---------------------------------------------------------------- summaries
-def event_summary(core: Core, ev: Event) -> dict:
+SEAT_STATES = ("ATTENDING", "CONFIRMED")
+PENDING_STATES = ("INVITED", "MAYBE", "CLARIFICATION_PENDING")
+
+
+def event_summaries(core: Core, evs: list[Event]) -> list[dict]:
+    """Summaries for many events using a FIXED number of queries (5), however many events there are.
+    (The old per-event version did ~15 round-trips each, which made /api/events and /api/dashboard take 6-10 s on a remote DB.)"""
+    if not evs:
+        return []
     s = core.session
-    gs = s.execute(select(Guest).where(Guest.event_id == ev.id)).scalars().all()
-    seat_states = ("ATTENDING", "CONFIRMED")
-    seated = [g for g in gs if g.status in seat_states]
-    pending_states = ("INVITED", "MAYBE", "CLARIFICATION_PENDING")
-    c = {
-        "invited": len(gs),
-        "attending_guests": len(seated),
-        "plus_ones": sum(g.plus_ones for g in seated),
-        "headcount": sum(g.party_size for g in seated),
-        "pending": sum(1 for g in gs if g.status in pending_states),
-        "declined": sum(1 for g in gs if g.status == "DECLINED"),
-        "waitlisted": sum(1 for g in gs if g.status == "WAITLISTED"),
-        "waitlisted_seats": sum(g.party_size for g in gs if g.status == "WAITLISTED"),
-        "no_reply": sum(1 for g in gs if g.status == "NO_REPLY"),
-        "vip_total": sum(1 for g in gs if g.is_vip),
-        "vip_attending": sum(1 for g in gs if g.is_vip and g.status in seat_states),
-        "vip_pending": sum(1 for g in gs if g.is_vip and g.status in pending_states),
-        "vip_declined": sum(1 for g in gs if g.is_vip and g.status == "DECLINED"),
-        "vip_waitlisted": sum(1 for g in gs if g.is_vip and g.status == "WAITLISTED"),
-        "do_not_contact": sum(1 for g in gs if g.do_not_contact),
-    }
-    c["seats_left"] = ev.venue_capacity - c["headcount"]
-    attention = []
-    dead = s.execute(select(func.count()).select_from(EmailJob).where(EmailJob.event_id == ev.id, EmailJob.status == "DEAD")).scalar()
-    if dead:
-        attention.append(f"{dead} email(s) failed to send")
-    unmatched = s.execute(select(func.count()).select_from(EmailMessage).where(
-        EmailMessage.event_id == ev.id, EmailMessage.status == "UNMATCHED")).scalar()
-    if unmatched:
-        attention.append(f"{unmatched} unmatched reply(ies) quarantined")
-    esc = s.execute(select(func.count()).select_from(VipEscalation).where(VipEscalation.event_id == ev.id)).scalar()
-    if esc:
-        attention.append(f"{esc} VIP escalation(s) need a host decision")
-    if c["vip_waitlisted"]:
-        attention.append(f"{c['vip_waitlisted']} VIP(s) waitlisted")
-    missed = s.execute(select(func.count()).select_from(EmailMessage).where(
-        EmailMessage.event_id == ev.id, EmailMessage.status == "LATE", EmailMessage.original_ts < ev.closes_at)).scalar() if ev.closes_at else 0
-    if missed:
-        attention.append(f"{missed} reply(ies) written before the deadline arrived after the final report - please review")
-    now = core.eff_now(ev)
-    remaining = max(0, int((ev.closes_at - now).total_seconds())) if ev.status == "ACTIVE" and ev.closes_at else None
-    if ev.status == "ACTIVE" and c["vip_pending"] and remaining is not None and remaining < 15 * 60:
-        attention.append(f"{c['vip_pending']} VIP(s) have not replied and the window closes soon")
-    return {
-        "id": ev.id, "event_code": ev.event_code, "name": ev.name, "venue_capacity": ev.venue_capacity,
-        "host_email": ev.host_email, "status": ev.status, "reminder_gap_minutes": ev.reminder_gap_minutes,
-        "rsvp_window_minutes": ev.rsvp_window_minutes, "launched_at": iso(ev.launched_at), "closes_at": iso(ev.closes_at),
-        "closes_at_ist": to_ist_str(ev.closes_at), "finalized_at": iso(ev.finalized_at), "seconds_remaining": remaining,
-        "email_mode": ev.email_mode, "live": ev.email_mode == "live", "simulated_clock_offset_seconds": ev.sim_offset_seconds, "counts": c,
-        "attention": attention, "source_filename": ev.source_filename, "created_at": iso(ev.created_at),
-    }
+    ids = [e.id for e in evs]
+    rows = s.execute(select(Guest.event_id, Guest.status, Guest.is_vip, Guest.do_not_contact, func.count(), func.coalesce(func.sum(Guest.plus_ones), 0))
+                     .where(Guest.event_id.in_(ids)).group_by(Guest.event_id, Guest.status, Guest.is_vip, Guest.do_not_contact)).all()
+    dead = dict(s.execute(select(EmailJob.event_id, func.count()).where(EmailJob.event_id.in_(ids), EmailJob.status == "DEAD").group_by(EmailJob.event_id)).all())
+    unmatched = dict(s.execute(select(EmailMessage.event_id, func.count()).where(EmailMessage.event_id.in_(ids), EmailMessage.status == "UNMATCHED")
+                               .group_by(EmailMessage.event_id)).all())
+    esc = dict(s.execute(select(VipEscalation.event_id, func.count()).where(VipEscalation.event_id.in_(ids)).group_by(VipEscalation.event_id)).all())
+    missed = dict(s.execute(select(EmailMessage.event_id, func.count()).join(Event, Event.id == EmailMessage.event_id)
+                            .where(EmailMessage.event_id.in_(ids), EmailMessage.status == "LATE", EmailMessage.original_ts < Event.closes_at)
+                            .group_by(EmailMessage.event_id)).all())
+    agg: dict[int, dict] = {i: {k: 0 for k in ("invited", "attending_guests", "plus_ones", "headcount", "pending", "declined", "waitlisted",
+                                               "waitlisted_seats", "no_reply", "vip_total", "vip_attending", "vip_pending", "vip_declined",
+                                               "vip_waitlisted", "do_not_contact")} for i in ids}
+    for eid, status, vip, dnc, n, plus in rows:
+        c, plus = agg[eid], int(plus or 0)
+        c["invited"] += n
+        if vip:
+            c["vip_total"] += n
+        if dnc:
+            c["do_not_contact"] += n
+        if status in SEAT_STATES:
+            c["attending_guests"] += n; c["plus_ones"] += plus; c["headcount"] += n + plus
+            c["vip_attending"] += n if vip else 0
+        elif status in PENDING_STATES:
+            c["pending"] += n; c["vip_pending"] += n if vip else 0
+        elif status == "DECLINED":
+            c["declined"] += n; c["vip_declined"] += n if vip else 0
+        elif status == "WAITLISTED":
+            c["waitlisted"] += n; c["waitlisted_seats"] += n + plus; c["vip_waitlisted"] += n if vip else 0
+        elif status == "NO_REPLY":
+            c["no_reply"] += n
+    out = []
+    for ev in evs:
+        c = agg[ev.id]
+        c["seats_left"] = ev.venue_capacity - c["headcount"]
+        attention = []
+        if dead.get(ev.id):
+            attention.append(f"{dead[ev.id]} email(s) failed to send")
+        if unmatched.get(ev.id):
+            attention.append(f"{unmatched[ev.id]} unmatched reply(ies) quarantined")
+        if esc.get(ev.id):
+            attention.append(f"{esc[ev.id]} VIP escalation(s) need a host decision")
+        if c["vip_waitlisted"]:
+            attention.append(f"{c['vip_waitlisted']} VIP(s) waitlisted")
+        if missed.get(ev.id):
+            attention.append(f"{missed[ev.id]} reply(ies) written before the deadline arrived after the final report - please review")
+        now = core.eff_now(ev)
+        remaining = max(0, int((ev.closes_at - now).total_seconds())) if ev.status == "ACTIVE" and ev.closes_at else None
+        if ev.status == "ACTIVE" and c["vip_pending"] and remaining is not None and remaining < 15 * 60:
+            attention.append(f"{c['vip_pending']} VIP(s) have not replied and the window closes soon")
+        out.append({
+            "id": ev.id, "event_code": ev.event_code, "name": ev.name, "venue_capacity": ev.venue_capacity,
+            "host_email": ev.host_email, "status": ev.status, "reminder_gap_minutes": ev.reminder_gap_minutes,
+            "rsvp_window_minutes": ev.rsvp_window_minutes, "launched_at": iso(ev.launched_at), "closes_at": iso(ev.closes_at),
+            "closes_at_ist": to_ist_str(ev.closes_at), "finalized_at": iso(ev.finalized_at), "seconds_remaining": remaining,
+            "email_mode": ev.email_mode, "live": ev.email_mode == "live", "simulated_clock_offset_seconds": ev.sim_offset_seconds, "counts": c,
+            "attention": attention, "source_filename": ev.source_filename, "created_at": iso(ev.created_at),
+        })
+    return out
+
+
+def event_summary(core: Core, ev: Event) -> dict:
+    return event_summaries(core, [ev])[0]
 
 
 def guest_row(g: Guest) -> dict:
@@ -320,7 +345,7 @@ async def create_event(file: UploadFile | None = File(default=None), launch: str
 def dashboard(core: Core = Depends(get_core)):
     lazy_tick(core)
     evs = core.session.execute(select(Event).order_by(Event.id.desc())).scalars().all()
-    sums = [event_summary(core, e) for e in evs]
+    sums = event_summaries(core, evs)
     return {
         "total_events": len(evs), "active_events": sum(1 for e in evs if e.status == "ACTIVE"),
         "completed_events": sum(1 for e in evs if e.status == "COMPLETED"),
@@ -337,7 +362,7 @@ def dashboard(core: Core = Depends(get_core)):
 @app.get("/api/events", dependencies=[Depends(require_auth)])
 def list_events(core: Core = Depends(get_core)):
     lazy_tick(core)
-    return [event_summary(core, e) for e in core.session.execute(select(Event).order_by(Event.id.desc())).scalars()]
+    return event_summaries(core, core.session.execute(select(Event).order_by(Event.id.desc())).scalars().all())
 
 
 @app.get("/api/events/{code}", dependencies=[Depends(require_auth)])

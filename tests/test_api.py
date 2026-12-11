@@ -203,6 +203,7 @@ def test_email_test_endpoint_is_safe_and_honest_in_mock_mode(client, monkeypatch
 
 def test_lazy_tick_is_throttled_across_requests(client, monkeypatch):
     calls = []
+    assert upload(client).status_code == 201                 # an ACTIVE event, so there is something that may be due
     import bb.services.runner as runner
     import bb.api as api
     real = runner.run_cycle
@@ -212,3 +213,29 @@ def test_lazy_tick_is_throttled_across_requests(client, monkeypatch):
         monkeypatch.setattr(api, "_last_lazy", 0.0)          # bypass the per-process 3s guard; the DB throttle must still hold
         assert client.get("/api/events").status_code == 200
     assert len(calls) == 1                                   # one tick for four page views within 20s
+
+
+def test_idle_system_skips_the_scheduler_cycle_entirely(client, monkeypatch):
+    import bb.services.runner as runner
+    import bb.api as api
+    calls = []
+    monkeypatch.setattr(runner, "run_cycle", lambda core, *a, **k: calls.append(1))
+    monkeypatch.setattr(api, "_last_lazy", 0.0)
+    assert client.get("/api/events").status_code == 200
+    assert calls == []                                        # no active events, no pending jobs -> no work, no queries wasted
+
+
+def test_summaries_use_a_fixed_number_of_queries(client):
+    from sqlalchemy import event as sa_event
+    import bb.db
+    for i in range(1, 7):
+        up = make_xlsx(guests=guests_n(5, vip=(1,)), event=[f"EV-{i:02d}", f"Event {i}", 20, "h@x.com", 15, 45])
+        assert upload(client, up).status_code == 201
+        client.post(f"/api/events/EV-{i:02d}/simulate-reply", json={"guest_code": "G002", "body": "Yes, bringing my wife"})
+    n = {"q": 0}
+    sa_event.listen(bb.db._engine, "before_cursor_execute", lambda *a, **k: n.__setitem__("q", n["q"] + 1))
+    import bb.api as api
+    api._last_lazy = time_now = __import__("time").time()     # keep the lazy tick out of the measurement
+    r = client.get("/api/dashboard")
+    assert r.status_code == 200 and r.json()["total_events"] == 6 and r.json()["confirmed_attendance"] == 12
+    assert n["q"] <= 12, n["q"]                               # 6 events used to need ~90 queries
